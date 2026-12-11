@@ -1,6 +1,6 @@
 # 雙北公車 iOS 原生版（SwiftUI）
 
-雙北公車網站的原生 iOS 版 v1。透過既有 Cloudflare Worker proxy
+雙北公車網站的原生 iOS 版 v1.1（v2 介面大改版）。透過既有 Cloudflare Worker proxy
 （`https://bus-api-tw.rmcpmstore.workers.dev/api/bus`）呼叫 TDX 即時資料，
 不需要另外申請金鑰。最低支援 iOS 17。
 
@@ -16,8 +16,13 @@
 - 最近查詢（5 條）、收藏路線，本機持久化（UserDefaults）
 - 營運通告（Alert 依 Scope 比對，有符合才顯示）、末班車警告
   （Schedule 推導末班發車時間；無班表時只做保守提醒，不顯示推測時間）
-- 外觀模式四選一：跟隨系統／淺色／深色／**OLED 純黑**（背景與卡片純黑 #000000、
-  細邊框區隔、地圖深色加半透明黑遮罩降亮度），選擇會記住；設定入口在首頁右上角齒輪
+- 外觀模式四選一：跟隨系統／淺色／深色／**OLED 純黑**（背景純黑 #000000、
+  卡片極深藍灰 #0A0F1A＋藍灰邊框保留層次、地圖平面樣式加低濃度壓暗遮罩），
+  選擇會記住；設定頁有四種模式預覽卡，入口在首頁右上角圓形齒輪鈕
+- v2 介面：品牌藍漸層徽章／卡片設計（與網站版 #2563eb 同一語言）、搜尋輸入即查
+  （400ms debounce）＋熱門路線 chips、通勤卡片藍色漸層＋ETA 色階膠囊、
+  站牌時間軸；點站牌列地圖平滑放大置中（約 500m）並高亮標記、點地圖標記
+  反向捲動站牌列、地圖放大後顯示每站站名標籤（span < 0.02）、「顯示全路線」按鈕
 
 ## 專案結構
 
@@ -28,6 +33,7 @@ TaipeiEBus/
   Models.swift               TDX 資料模型、ETA 狀態文字、Shape WKT 解析
   APIClient.swift            Worker proxy 呼叫（搜尋邏輯與網站一致）
   Theme.swift                外觀模式與色票（含 OLED 純黑）
+  Components.swift           共用元件：卡片表面、路線徽章、ETA 膠囊、空狀態/警示卡
   Stores.swift               收藏／最近查詢／通勤卡片持久化、定位
   HomeView.swift             首頁：搜尋、通勤卡片、收藏、最近查詢
   RouteView.swift            路線頁 + ViewModel、車輛資訊
@@ -52,7 +58,7 @@ TaipeiEBus/
 3. 跑完後在該次 run 的 **Artifacts** 下載 `TaipeiEBus-unsigned-ipa`，
    解壓得到 `TaipeiEBus-unsigned.ipa`。
 
-workflow 內容：macos-14 runner → 安裝 XcodeGen → `xcodegen generate` →
+workflow 內容：macos-15 runner → 安裝 XcodeGen → `xcodegen generate` →
 `xcodebuild archive CODE_SIGNING_ALLOWED=NO` → 打包 `Payload/` 成 `.ipa` → 上傳 artifact。
 
 ## 用自己的證書簽名安裝
