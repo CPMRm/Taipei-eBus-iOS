@@ -1,6 +1,6 @@
 # 雙北公車 iOS 原生版（SwiftUI）
 
-雙北公車網站的原生 iOS 版 v1.1（v2 介面大改版）。透過既有 Cloudflare Worker proxy
+雙北公車網站的原生 iOS 版 v1.2（v3 Liquid Glass 玻璃 UI）。透過既有 Cloudflare Worker proxy
 （`https://bus-api-tw.rmcpmstore.workers.dev/api/bus`）呼叫 TDX 即時資料，
 不需要另外申請金鑰。最低支援 iOS 17。
 
@@ -20,9 +20,14 @@
   卡片極深藍灰 #0A0F1A＋藍灰邊框保留層次、地圖平面樣式加低濃度壓暗遮罩），
   選擇會記住；設定頁有四種模式預覽卡，入口在首頁右上角圓形齒輪鈕
 - v2 介面：品牌藍漸層徽章／卡片設計（與網站版 #2563eb 同一語言）、搜尋輸入即查
-  （400ms debounce）＋熱門路線 chips、通勤卡片藍色漸層＋ETA 色階膠囊、
-  站牌時間軸；點站牌列地圖平滑放大置中（約 500m）並高亮標記、點地圖標記
-  反向捲動站牌列、地圖放大後顯示每站站名標籤（span < 0.02）、「顯示全路線」按鈕
+  （400ms debounce）、通勤卡片藍色漸層＋ETA 色階膠囊、站牌時間軸；
+  點站牌列地圖平滑放大置中（約 500m）並高亮標記、點地圖標記反向捲動站牌列、
+  地圖放大後顯示每站站名標籤（span < 0.02）、「顯示全路線」按鈕
+- v3 Liquid Glass：iOS 26 使用真正的玻璃材質（`.glassEffect`，部署目標仍 iOS 17、
+  舊系統 fallback 毛玻璃），彩色漸層＋光暈環境背景讓玻璃折射；搜尋膠囊、卡片、
+  方向切換、地圖浮動按鈕皆為玻璃。首頁豐富化：時段問候＋日期、附近站牌
+  （定位查 Station nearby 500m／擴大 1000m，點站牌開看板看各路線 ETA 由近到遠）、
+  營運通告摘要（無通告顯示「目前營運正常」）、熱門路線磚格
 
 ## 專案結構
 
@@ -33,9 +38,10 @@ TaipeiEBus/
   Models.swift               TDX 資料模型、ETA 狀態文字、Shape WKT 解析
   APIClient.swift            Worker proxy 呼叫（搜尋邏輯與網站一致）
   Theme.swift                外觀模式與色票（含 OLED 純黑）
-  Components.swift           共用元件：卡片表面、路線徽章、ETA 膠囊、空狀態/警示卡
+  Components.swift           共用元件：Liquid Glass 表面、環境背景、路線徽章、ETA 膠囊
   Stores.swift               收藏／最近查詢／通勤卡片持久化、定位
-  HomeView.swift             首頁：搜尋、通勤卡片、收藏、最近查詢
+  HomeView.swift             首頁：問候、搜尋、通勤卡片、附近站牌、通告、熱門、收藏
+  StationBoardView.swift     站牌看板（各路線 ETA 由近到遠）
   RouteView.swift            路線頁 + ViewModel、車輛資訊
   MapView.swift              MapKit 地圖
   SettingsView.swift         外觀模式設定
@@ -58,8 +64,10 @@ TaipeiEBus/
 3. 跑完後在該次 run 的 **Artifacts** 下載 `TaipeiEBus-unsigned-ipa`，
    解壓得到 `TaipeiEBus-unsigned.ipa`。
 
-workflow 內容：macos-15 runner → 安裝 XcodeGen → `xcodegen generate` →
-`xcodebuild archive CODE_SIGNING_ALLOWED=NO` → 打包 `Payload/` 成 `.ipa` → 上傳 artifact。
+workflow 內容：macos-15 runner（排隊快）→ 選 Xcode 26.3（Liquid Glass 需 iOS 26 SDK
+編譯，`sudo xcode-select -s /Applications/Xcode_26.3.app`）→ 安裝 XcodeGen →
+`xcodegen generate` → `xcodebuild archive CODE_SIGNING_ALLOWED=NO` →
+打包 `Payload/` 成 `.ipa` → 上傳 artifact。
 
 ## 用自己的證書簽名安裝
 
@@ -76,7 +84,7 @@ workflow 內容：macos-15 runner → 安裝 XcodeGen → `xcodegen generate` �
 檢查過 Worker 程式（`bus-api-tw/src/index.js`）：它**只回 CORS header、
 不會擋下無 Origin 的請求**。原生 App 不受瀏覽器 CORS 限制，
 所以目前 Worker **不需要任何修改**，App 可直接呼叫。
-App 端已預留自訂 header `X-TaipeiEBus-Client: ios/1.0`；
+App 端已預留自訂 header `X-TaipeiEBus-Client: ios/1.2`；
 日後若想在 Worker 端識別或限制 App 流量，可檢查這個 header
 （注意它可被偽造，只適合做流量識別、不適合當驗證）。
 
@@ -88,4 +96,6 @@ App 端已預留自訂 header `X-TaipeiEBus-Client: ios/1.0`；
   若通告沒顯示，先確認該路線當下是否真的有符合的通告。
 - Vehicle 端點的低地板欄位（`IsLowFloor`）若 TDX 未提供，車輛資訊就不顯示該列。
 - 同方向有多個支線變體時，站序取站數最多的一筆；搜尋結果起訖站取 Direction 0 首末站。
-- v1 未納入：站牌名稱搜尋、桌面 Widget、鎖定畫面即時動態、到站／下車通知。
+- 未納入：站牌名稱搜尋、桌面 Widget、鎖定畫面即時動態、到站／下車通知。
+- 附近站牌看板以站位 StopID 逐一查 ETA 合併；若 TDX 站位資料缺 Stops 或 ETA
+  查不到，看板退回經過路線清單（點了進路線頁），不顯示假資料。
