@@ -155,6 +155,12 @@ struct RouteView: View {
     @EnvironmentObject private var locationManager: LocationManager
     @StateObject private var viewModel: RouteViewModel
     @State private var selectedVehicle: VehiclePosition?
+    /// 點站牌列選取的站（地圖放大置中＋標記高亮＋列選取狀態）
+    @State private var selectedStopID: String?
+    @State private var focusCoordinate: CLLocationCoordinate2D?
+    @State private var focusRequest = 0
+    @State private var fitRequest = 0
+    @State private var mapVisible = false
 
     init(summary: RouteSummary, initialDirection: Int? = nil) {
         self.summary = summary
@@ -163,78 +169,62 @@ struct RouteView: View {
     }
 
     var body: some View {
-        List {
-            if viewModel.directions.count > 1 {
-                directionSection
-            }
-            if !viewModel.alerts.isEmpty {
-                alertsSection
-            }
-            if let warning = lastBusWarning {
-                Section {
-                    Label(warning, systemImage: "moon.fill")
-                        .font(.footnote.weight(.semibold))
-                        .foregroundStyle(.orange)
-                        .listRowBackground(palette.card)
-                }
-            }
-            if !viewModel.stops.isEmpty {
-                mapSection
-                stopsSection
-            }
-            if viewModel.isLoading {
-                Section {
-                    HStack {
-                        Spacer()
-                        ProgressView("載入中…")
-                        Spacer()
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    headerCard
+                    if viewModel.directions.count > 1 {
+                        directionPicker
                     }
-                    .listRowBackground(palette.card)
-                }
-            }
-            if let error = viewModel.errorMessage {
-                Section {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(error).foregroundStyle(.red)
-                        Button("重新載入") {
-                            Task { await viewModel.load(initialDirection: initialDirection) }
-                        }
+                    ForEach(viewModel.alerts) { alert in
+                        WarningCard(systemImage: "exclamationmark.triangle.fill",
+                                    title: alert.Title ?? "營運通告",
+                                    message: alert.Description ?? "",
+                                    palette: palette)
                     }
-                    .listRowBackground(palette.card)
+                    if let warning = lastBusWarning {
+                        WarningCard(systemImage: "moon.fill",
+                                    title: nil,
+                                    message: warning,
+                                    palette: palette)
+                    }
+                    if viewModel.isLoading && viewModel.stops.isEmpty {
+                        loadingCard
+                    }
+                    if let error = viewModel.errorMessage {
+                        errorCard(error)
+                    }
+                    if !viewModel.stops.isEmpty {
+                        mapCard(proxy: proxy)
+                            .id("routeMap")
+                        stopsCard(proxy: proxy)
+                    }
                 }
+                .padding(.horizontal, 18)
+                .padding(.top, 12)
+                .padding(.bottom, 32)
             }
-        }
-        .scrollContentBackground(.hidden)
-        .background(palette.background)
-        .navigationTitle("\(summary.routeName) · \(summary.city.displayName)")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    store.toggleFavorite(filledSummary)
-                } label: {
-                    Image(systemName: store.isFavorite(summary) ? "star.fill" : "star")
-                        .foregroundStyle(store.isFavorite(summary) ? .yellow : palette.secondaryText)
-                }
-                .accessibilityLabel("收藏路線")
-            }
-        }
-        .refreshable {
-            await viewModel.refreshLive(autoSwitchDirection: false)
-        }
-        .sheet(item: $selectedVehicle) { vehicle in
-            VehicleDetailView(vehicle: vehicle, city: summary.city)
-                .presentationDetents([.height(280)])
-        }
-        .task {
-            locationManager.requestIfNeeded()
-            await viewModel.load(initialDirection: initialDirection)
-            store.recordRecent(filledSummary)
-            // 每 15 秒自動更新即時資料（與網站一致）
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 15_000_000_000)
-                if Task.isCancelled { break }
+            .background(palette.background)
+            .navigationTitle("\(summary.routeName) · \(summary.city.displayName)")
+            .navigationBarTitleDisplayMode(.inline)
+            .refreshable {
                 await viewModel.refreshLive(autoSwitchDirection: false)
+            }
+            .sheet(item: $selectedVehicle) { vehicle in
+                VehicleDetailView(vehicle: vehicle, city: summary.city)
+                    .presentationDetents([.height(320)])
+            }
+            .task {
+                locationManager.requestIfNeeded()
+                await viewModel.load(initialDirection: initialDirection)
+                store.recordRecent(filledSummary)
+                // 每 15 秒自動更新即時資料（與網站一致）。
+                // 只更新資料、不動地圖 camera，使用者放大的地圖不會被拉回去。
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 15_000_000_000)
+                    if Task.isCancelled { break }
+                    await viewModel.refreshLive(autoSwitchDirection: false)
+                }
             }
         }
     }
@@ -250,76 +240,221 @@ struct RouteView: View {
         return result
     }
 
-    // MARK: 區塊
+    // MARK: 頂部路線卡
 
-    private var directionSection: some View {
-        Section {
-            Picker("方向", selection: $viewModel.direction) {
-                ForEach(viewModel.directions, id: \.self) { dir in
-                    Text("往\(viewModel.destinationName(for: dir))").tag(dir)
-                }
-            }
-            .pickerStyle(.segmented)
-            .listRowBackground(palette.card)
-        }
-    }
-
-    private var alertsSection: some View {
-        Section("營運通告") {
-            ForEach(viewModel.alerts) { alert in
-                VStack(alignment: .leading, spacing: 4) {
-                    if let title = alert.Title, !title.isEmpty {
-                        Text(title).fontWeight(.semibold)
-                            .foregroundStyle(palette.primaryText)
+    private var headerCard: some View {
+        HStack(spacing: 14) {
+            RouteBadge(name: summary.routeName, palette: palette, large: true)
+            VStack(alignment: .leading, spacing: 5) {
+                Text(endpointsText)
+                    .font(.body.weight(.bold))
+                    .foregroundStyle(palette.primaryText)
+                    .lineLimit(2)
+                HStack(spacing: 7) {
+                    CityTag(city: summary.city, palette: palette)
+                    if !viewModel.stops.isEmpty {
+                        infoChip(icon: "mappin.and.ellipse",
+                                 text: "\(viewModel.stops.count) 站")
                     }
-                    if let description = alert.Description, !description.isEmpty {
-                        Text(description)
-                            .font(.footnote)
-                            .foregroundStyle(palette.secondaryText)
+                    if !viewModel.currentVehicles.isEmpty {
+                        infoChip(icon: "bus.fill",
+                                 text: "\(viewModel.currentVehicles.count) 輛行駛中")
                     }
                 }
-                .listRowBackground(palette.card)
             }
+            Spacer(minLength: 4)
+            FavoriteStarButton(summary: filledSummary, palette: palette)
         }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .cardSurface(palette, cornerRadius: 20, elevated: true)
     }
 
-    private var mapSection: some View {
-        Section {
-            RouteMapView(
-                stops: viewModel.stops,
-                vehicles: viewModel.currentVehicles,
-                polyline: viewModel.polyline,
-                nearestStopID: nearestStop?.id,
-                fitKey: "\(summary.id)|\(viewModel.direction)"
-            ) { vehicle in
-                selectedVehicle = vehicle
+    private var endpointsText: String {
+        let filled = filledSummary
+        if filled.departure.isEmpty && filled.destination.isEmpty {
+            return "即時到站資訊"
+        }
+        if filled.departure.isEmpty { return "往\(filled.destination)" }
+        if filled.destination.isEmpty { return filled.departure }
+        return "\(filled.departure) → \(filled.destination)"
+    }
+
+    private func infoChip(icon: String, text: String) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: icon)
+                .font(.caption2.weight(.bold))
+            Text(text)
+                .font(.caption.weight(.semibold))
+        }
+        .foregroundStyle(palette.secondaryText)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(palette.chip)
+        .clipShape(Capsule())
+    }
+
+    // MARK: 方向膠囊切換
+
+    private var directionPicker: some View {
+        HStack(spacing: 6) {
+            ForEach(viewModel.directions, id: \.self) { dir in
+                let isSelected = viewModel.direction == dir
+                Button {
+                    guard viewModel.direction != dir else { return }
+                    withAnimation(.easeInOut(duration: 0.22)) {
+                        viewModel.direction = dir
+                        // 方向切換清除選取站，地圖由 fitKey 變化回到全路線
+                        selectedStopID = nil
+                        focusCoordinate = nil
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.right.circle.fill")
+                            .font(.subheadline.weight(.bold))
+                        Text("往\(viewModel.destinationName(for: dir))")
+                            .font(.subheadline.weight(.bold))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(isSelected ? Color.white : palette.secondaryText)
+                    .frame(maxWidth: .infinity, minHeight: 48)
+                    .background {
+                        if isSelected {
+                            Capsule().fill(palette.brandGradient)
+                        } else {
+                            Capsule().fill(palette.chip)
+                        }
+                    }
+                    .overlay(Capsule().stroke(palette.border, lineWidth: isSelected ? 0 : 0.8))
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("往\(viewModel.destinationName(for: dir))方向")
+                .accessibilityAddTraits(isSelected ? [.isSelected] : [])
             }
-            .frame(height: 300)
-            .clipShape(RoundedRectangle(cornerRadius: 14))
-            .listRowInsets(EdgeInsets())
-            .listRowBackground(palette.background)
-        } header: {
-            HStack {
-                Text("往\(viewModel.destinationName(for: viewModel.direction))")
+        }
+        .padding(5)
+        .cardSurface(palette, cornerRadius: 30)
+    }
+
+    // MARK: 地圖卡
+
+    private func mapCard(proxy: ScrollViewProxy) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ZStack(alignment: .bottomTrailing) {
+                RouteMapView(
+                    stops: viewModel.stops,
+                    vehicles: viewModel.currentVehicles,
+                    polyline: viewModel.polyline,
+                    nearestStopID: nearestStop?.id,
+                    selectedStopID: selectedStopID,
+                    fitKey: "\(summary.id)|\(viewModel.direction)",
+                    fitRequest: fitRequest,
+                    focusCoordinate: focusCoordinate,
+                    focusRequest: focusRequest
+                ) { vehicle in
+                    selectedVehicle = vehicle
+                } onStopTap: { stop in
+                    // 點地圖標記：選取該站並捲動站牌列到該站（不動地圖 camera）
+                    selectStop(stop, proxy: proxy, focusMap: false)
+                    withAnimation(.easeInOut(duration: 0.35)) {
+                        proxy.scrollTo("stop-\(stop.id)", anchor: .center)
+                    }
+                }
+                .frame(height: 250)
+
+                Button {
+                    selectedStopID = nil
+                    focusCoordinate = nil
+                    fitRequest += 1
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "arrow.up.left.and.arrow.down.right")
+                            .font(.caption.weight(.bold))
+                        Text("顯示全路線")
+                            .font(.caption.weight(.bold))
+                    }
+                    .foregroundStyle(palette.accent)
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 40)
+                    .background(palette.cardElevated.opacity(0.94))
+                    .clipShape(Capsule())
+                    .overlay(Capsule().stroke(palette.border, lineWidth: 1))
+                    .shadow(color: .black.opacity(0.18), radius: 6, x: 0, y: 2)
+                }
+                .buttonStyle(.plain)
+                .padding(10)
+                .accessibilityLabel("顯示全路線範圍")
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+
+            HStack(spacing: 7) {
+                Image(systemName: "location.fill")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(palette.accent)
+                Text(mapFooterText)
+                    .font(.footnote)
+                    .foregroundStyle(palette.secondaryText)
+                    .lineLimit(1)
                 Spacer()
                 if let updated = viewModel.lastUpdated {
                     Text("更新 \(updated.formatted(date: .omitted, time: .standard))")
                         .font(.caption2)
+                        .foregroundStyle(palette.secondaryText)
                 }
+                Button {
+                    Task { await viewModel.refreshLive(autoSwitchDirection: false) }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.footnote.weight(.bold))
+                        .foregroundStyle(palette.accent)
+                        .frame(width: 40, height: 40)
+                        .background(palette.chip)
+                        .clipShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("立即更新即時資料")
             }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
         }
+        .cardSurface(palette, cornerRadius: 20, elevated: true)
+        .onAppear { mapVisible = true }
+        .onDisappear { mapVisible = false }
     }
 
-    private var stopsSection: some View {
-        Section("站牌（\(viewModel.stops.count) 站）") {
-            ForEach(viewModel.stops) { stop in
-                stopRow(stop)
-            }
+    private var mapFooterText: String {
+        if let selectedStopID,
+           let stop = viewModel.stops.first(where: { $0.id == selectedStopID }) {
+            return "已定位到「\(stop.name)」"
         }
+        return "往\(viewModel.destinationName(for: viewModel.direction)) · 點站牌可在地圖上定位"
     }
 
-    private func stopRow(_ stop: BusStop) -> some View {
+    // MARK: 站牌時間軸
+
+    private func stopsCard(proxy: ScrollViewProxy) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            SectionHeader(title: "站牌", systemImage: "list.bullet",
+                          trailing: "\(viewModel.stops.count) 站 · 點站牌定位地圖",
+                          palette: palette)
+                .padding(.bottom, 8)
+
+            ForEach(Array(viewModel.stops.enumerated()), id: \.element.id) { index, stop in
+                stopRow(stop, isFirst: index == 0,
+                        isLast: index == viewModel.stops.count - 1,
+                        proxy: proxy)
+            }
+        }
+        .padding(16)
+        .cardSurface(palette, cornerRadius: 20)
+    }
+
+    private func stopRow(_ stop: BusStop, isFirst: Bool, isLast: Bool,
+                         proxy: ScrollViewProxy) -> some View {
         let eta = viewModel.eta(for: stop)
+        let isSelected = selectedStopID == stop.id
+        let isNearest = stop.id == nearestStop?.id
         let pin = CommutePin(
             routeName: summary.routeName,
             cityRaw: summary.cityRaw,
@@ -329,46 +464,163 @@ struct RouteView: View {
             stopID: stop.StopID,
             stopName: stop.name
         )
-        return HStack(spacing: 10) {
-            Text("\(stop.sequence)")
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(palette.secondaryText)
-                .frame(width: 28, alignment: .trailing)
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(stop.name)
-                        .foregroundStyle(palette.primaryText)
-                    if stop.id == nearestStop?.id {
-                        Text("最近")
-                            .font(.caption2.bold())
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color.orange)
-                            .foregroundStyle(.white)
-                            .clipShape(Capsule())
+        return HStack(spacing: 4) {
+            Button {
+                selectStop(stop, proxy: proxy)
+            } label: {
+                HStack(spacing: 12) {
+                    timelineDot(isFirst: isFirst, isLast: isLast,
+                                isSelected: isSelected, isNearest: isNearest,
+                                arriving: eta?.isArrivingSoon == true)
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Text(stop.name)
+                                .font(.body.weight(isSelected || isNearest ? .bold : .semibold))
+                                .foregroundStyle(palette.primaryText)
+                                .lineLimit(1)
+                            if isNearest {
+                                Text("最近")
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background(Color(hex: 0xEA580C))
+                                    .clipShape(Capsule())
+                            }
+                        }
+                        Text(stopSubtitle(stop, isNearest: isNearest))
+                            .font(.caption)
+                            .foregroundStyle(palette.secondaryText)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 6)
+                    ETAPill(text: eta?.displayText ?? "—", palette: palette)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("\(stop.name)，\(eta?.displayText ?? "無即時資訊")，點按在地圖上定位")
+
+            pinButton(pin)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(isSelected ? palette.accentSoft : Color.clear)
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(isSelected ? palette.accent : Color.clear, lineWidth: 1.2)
+        )
+        .id("stop-\(stop.id)")
+    }
+
+    private func timelineDot(isFirst: Bool, isLast: Bool, isSelected: Bool,
+                             isNearest: Bool, arriving: Bool) -> some View {
+        VStack(spacing: 0) {
+            Rectangle()
+                .fill(palette.accent.opacity(isFirst ? 0 : 0.35))
+                .frame(width: 2.5, height: 12)
+            ZStack {
+                Circle()
+                    .fill(isSelected || isNearest ? Color(hex: 0xEA580C)
+                          : (arriving ? Color(hex: 0x16A34A) : palette.cardElevated))
+                    .frame(width: isSelected ? 18 : 13, height: isSelected ? 18 : 13)
+                Circle()
+                    .stroke(isSelected || isNearest ? Color.white : palette.accent,
+                            lineWidth: 2.2)
+                    .frame(width: isSelected ? 18 : 13, height: isSelected ? 18 : 13)
+            }
+            Rectangle()
+                .fill(palette.accent.opacity(isLast ? 0 : 0.35))
+                .frame(width: 2.5)
+                .frame(maxHeight: .infinity)
+        }
+        .frame(width: 24, height: 56)
+    }
+
+    private func stopSubtitle(_ stop: BusStop, isNearest: Bool) -> String {
+        if isNearest, let distance = nearestDistance {
+            return "第 \(stop.sequence) 站 · 距離約 \(distanceText(distance))"
+        }
+        return "第 \(stop.sequence) 站"
+    }
+
+    private func pinButton(_ pin: CommutePin) -> some View {
+        let pinned = store.isPinned(pin)
+        return Button {
+            store.togglePin(pin)
+        } label: {
+            Image(systemName: pinned ? "pin.fill" : "pin")
+                .font(.body.weight(.semibold))
+                .foregroundStyle(pinned ? Color.white : palette.accent)
+                .frame(width: 44, height: 44)
+                .background {
+                    if pinned {
+                        Circle().fill(palette.brandGradient)
+                    } else {
+                        Circle().fill(palette.accentSoft)
                     }
                 }
-                if stop.id == nearestStop?.id, let distance = nearestDistance {
-                    Text("距離約 \(distanceText(distance))")
-                        .font(.caption)
-                        .foregroundStyle(palette.secondaryText)
-                }
-            }
-            Spacer()
-            Text(eta?.displayText ?? "—")
-                .fontWeight(.semibold)
-                .foregroundStyle(eta?.isArrivingSoon == true ? .red : palette.accent)
-            Button {
-                store.togglePin(pin)
-            } label: {
-                Image(systemName: store.isPinned(pin) ? "pin.fill" : "pin")
-                    .foregroundStyle(store.isPinned(pin) ? palette.accent : palette.secondaryText)
-            }
-            .buttonStyle(.borderless)
-            .accessibilityLabel(store.isPinned(pin) ? "取消釘選通勤卡片" : "釘選為通勤卡片")
         }
-        .padding(.vertical, 2)
-        .listRowBackground(palette.card)
+        .buttonStyle(.plain)
+        .accessibilityLabel(pinned ? "取消釘選通勤卡片" : "釘選為通勤卡片")
+    }
+
+    /// 點站牌列：選取該站、地圖平滑放大置中（約 500m），
+    /// 地圖不在可視範圍時捲動讓它露出來。圖釘按鈕是獨立按鈕，不會觸發這裡。
+    private func selectStop(_ stop: BusStop, proxy: ScrollViewProxy, focusMap: Bool = true) {
+        withAnimation(.easeInOut(duration: 0.22)) {
+            selectedStopID = stop.id
+        }
+        if focusMap, let coordinate = stop.coordinate {
+            focusCoordinate = coordinate
+            focusRequest += 1
+        }
+        if focusMap && !mapVisible {
+            withAnimation(.easeInOut(duration: 0.35)) {
+                proxy.scrollTo("routeMap", anchor: .top)
+            }
+        }
+    }
+
+    // MARK: 載入 / 錯誤
+
+    private var loadingCard: some View {
+        HStack(spacing: 12) {
+            ProgressView()
+                .tint(palette.accent)
+            Text("載入路線與即時資料中…")
+                .font(.subheadline)
+                .foregroundStyle(palette.secondaryText)
+            Spacer()
+        }
+        .padding(18)
+        .cardSurface(palette)
+    }
+
+    private func errorCard(_ message: String) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(palette.warning)
+            Text(message)
+                .font(.footnote)
+                .foregroundStyle(palette.primaryText)
+            Spacer()
+            Button("重新載入") {
+                Task { await viewModel.load(initialDirection: initialDirection) }
+            }
+            .font(.footnote.weight(.bold))
+            .foregroundStyle(palette.accent)
+            .frame(minHeight: 44)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 6)
+        .background(palette.warningSoft)
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(palette.warning.opacity(0.45), lineWidth: 1)
+        )
     }
 
     // MARK: 最近站牌 / 末班車
@@ -430,42 +682,86 @@ struct VehicleDetailView: View {
     let city: City
 
     @Environment(\.palette) private var palette
+    @Environment(\.dismiss) private var dismiss
     @State private var info: VehicleInfo?
 
     var body: some View {
         NavigationStack {
-            List {
-                row("車牌", vehicle.plate)
-                if let speed = vehicle.Speed {
-                    row("速度", "\(Int(speed.rounded())) km/h")
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    HStack(spacing: 14) {
+                        Image(systemName: "bus.fill")
+                            .font(.system(size: 24, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 54, height: 54)
+                            .background(palette.brandGradient)
+                            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(vehicle.plate)
+                                .font(.title2.weight(.heavy))
+                                .foregroundStyle(palette.primaryText)
+                            Text("即時車輛資訊")
+                                .font(.footnote)
+                                .foregroundStyle(palette.secondaryText)
+                        }
+                        Spacer()
+                    }
+                    .padding(16)
+                    .cardSurface(palette, cornerRadius: 20, elevated: true)
+
+                    VStack(spacing: 0) {
+                        if let speed = vehicle.Speed {
+                            detailRow(icon: "speedometer", title: "速度",
+                                      value: "\(Int(speed.rounded())) km/h")
+                        }
+                        if let gps = vehicle.GPSTime {
+                            detailRow(icon: "clock.fill", title: "GPS 時間",
+                                      value: gpsTimeText(gps))
+                        }
+                        if let lowFloor = info?.IsLowFloor {
+                            detailRow(icon: "figure.roll", title: "低地板",
+                                      value: lowFloor ? "是" : "否")
+                        }
+                        if let electric = info?.IsElectric, electric {
+                            detailRow(icon: "bolt.fill", title: "電動公車", value: "是")
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 6)
+                    .cardSurface(palette, cornerRadius: 20)
                 }
-                if let gps = vehicle.GPSTime {
-                    row("GPS 時間", gpsTimeText(gps))
-                }
-                if let lowFloor = info?.IsLowFloor {
-                    row("低地板", lowFloor ? "是" : "否")
-                }
-                if let electric = info?.IsElectric, electric {
-                    row("電動公車", "是")
-                }
+                .padding(18)
             }
-            .scrollContentBackground(.hidden)
             .background(palette.background)
             .navigationTitle("車輛資訊")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
             .task {
                 info = try? await APIClient.shared.vehicleInfo(plate: vehicle.plate, city: city)
             }
         }
     }
 
-    private func row(_ title: String, _ value: String) -> some View {
-        HStack {
-            Text(title).foregroundStyle(palette.secondaryText)
+    private func detailRow(icon: String, title: String, value: String) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: icon)
+                .font(.subheadline.weight(.bold))
+                .foregroundStyle(palette.accent)
+                .frame(width: 36, height: 36)
+                .background(palette.accentSoft)
+                .clipShape(Circle())
+            Text(title)
+                .foregroundStyle(palette.secondaryText)
             Spacer()
-            Text(value).fontWeight(.semibold).foregroundStyle(palette.primaryText)
+            Text(value)
+                .fontWeight(.bold)
+                .foregroundStyle(palette.primaryText)
         }
-        .listRowBackground(palette.card)
+        .padding(.vertical, 9)
     }
 
     private func gpsTimeText(_ iso: String) -> String {

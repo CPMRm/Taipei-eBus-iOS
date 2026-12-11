@@ -28,7 +28,7 @@ struct APIClient {
         guard let url = URL(string: urlString) else { throw APIError.badURL }
         var request = URLRequest(url: url)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue("ios/1.0", forHTTPHeaderField: "X-TaipeiEBus-Client")
+        request.setValue("ios/1.1", forHTTPHeaderField: "X-TaipeiEBus-Client")
         request.timeoutInterval = 20
         let (data, response) = try await URLSession.shared.data(for: request)
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
