@@ -82,6 +82,8 @@ struct StopsOfRoute: Decodable {
 }
 
 struct ETAEntry: Decodable {
+    var RouteName: LocalizedName?
+    var DestinationStopName: LocalizedName?
     var StopUID: String?
     var StopID: String?
     var StopName: LocalizedName?
@@ -208,6 +210,26 @@ struct AlertEntry: Decodable, Identifiable {
     var Title: String?
     var Description: String?
     var Scope: JSONValue?
+    var PublishTime: String?
+    var StartTime: String?
+    var EndTime: String?
+
+    /// 依 Start/End 判斷是否生效中；時間欄位缺失或解析不了就視為生效（寬容）
+    var isActiveNow: Bool {
+        let now = Date()
+        if let start = Self.parseDate(StartTime), start > now { return false }
+        if let end = Self.parseDate(EndTime), end < now { return false }
+        return true
+    }
+
+    private static func parseDate(_ text: String?) -> Date? {
+        guard let text else { return nil }
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let date = iso.date(from: text) { return date }
+        iso.formatOptions = [.withInternetDateTime]
+        return iso.date(from: text)
+    }
 
     var id: String { AlertID ?? (Title ?? UUID().uuidString) }
 
@@ -244,5 +266,62 @@ struct ScheduleEntry: Decodable {
             }
         }
         return candidates.max()
+    }
+}
+
+
+/// 名稱欄位寬容解碼：TDX 有些資源是 {Zh_tw, En} 物件、有些是純字串
+struct FlexibleName: Decodable, Hashable {
+    var text: String
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if let value = try? container.decode(String.self) {
+            text = value
+        } else if let localized = try? container.decode(LocalizedName.self) {
+            text = localized.text
+        } else {
+            text = ""
+        }
+    }
+}
+
+/// TDX Station（站位）：一個站位含多個站牌（不同路線/方向）
+struct StationStop: Decodable, Hashable {
+    var StopUID: String?
+    var StopID: String?
+    var StopName: FlexibleName?
+    var RouteUID: String?
+    var RouteID: String?
+    var RouteName: FlexibleName?
+}
+
+struct StationEntry: Decodable {
+    var StationID: String?
+    var StationName: FlexibleName?
+    var StationPosition: BusPosition?
+    var StationAddress: String?
+    var Stops: [StationStop]?
+}
+
+/// 首頁附近站牌（Station + 縣市 + 距離）
+struct NearbyStation: Identifiable, Hashable {
+    var stationID: String
+    var name: String
+    var cityRaw: String
+    var distance: Double
+    var stops: [StationStop]
+
+    var city: City { City(rawValue: cityRaw) ?? .taipei }
+    var id: String { "\(cityRaw)|\(stationID)" }
+
+    /// 經過路線（去重、排序）
+    var routeNames: [String] {
+        Array(Set(stops.compactMap { $0.RouteName?.text }.filter { !$0.isEmpty }))
+            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    }
+
+    var distanceText: String {
+        distance < 1000 ? "\(Int(distance.rounded())) 公尺"
+                        : String(format: "%.1f 公里", distance / 1000)
     }
 }

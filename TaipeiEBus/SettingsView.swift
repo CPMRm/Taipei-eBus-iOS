@@ -26,6 +26,30 @@ struct SettingsView: View {
                     }
 
                     VStack(alignment: .leading, spacing: 14) {
+                        SectionHeader(title: "Liquid Glass", systemImage: "drop.fill",
+                                      palette: palette)
+                        HStack(spacing: 14) {
+                            Image(systemName: "sparkles")
+                                .font(.title3.weight(.bold))
+                                .foregroundStyle(palette.accent)
+                                .frame(width: 48, height: 48)
+                                .glassPill(palette)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("玻璃介面自動啟用")
+                                    .font(.subheadline.weight(.bold))
+                                    .foregroundStyle(palette.primaryText)
+                                Text("iOS 26 使用真正的 Liquid Glass 材質，搜尋欄、卡片與按鈕會折射背景光暈；舊系統自動改用毛玻璃效果。OLED 純黑模式則維持深色邊框卡以省電。")
+                                    .font(.footnote)
+                                    .foregroundStyle(palette.secondaryText)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .padding(16)
+                        .glassCard(palette, cornerRadius: 20)
+                    }
+
+                    VStack(alignment: .leading, spacing: 14) {
                         SectionHeader(title: "關於", systemImage: "info.circle.fill",
                                       palette: palette)
                         HStack(spacing: 14) {
@@ -36,7 +60,7 @@ struct SettingsView: View {
                                 .background(palette.brandGradient)
                                 .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
                             VStack(alignment: .leading, spacing: 3) {
-                                Text("雙北公車 v1.1")
+                                Text("雙北公車 v1.2")
                                     .font(.body.weight(.bold))
                                     .foregroundStyle(palette.primaryText)
                                 Text("原生 SwiftUI 版，資料來源為 TDX 即時公車資料，經既有 API proxy 取得。")
@@ -52,7 +76,7 @@ struct SettingsView: View {
                 }
                 .padding(18)
             }
-            .background(palette.background)
+            .background(AmbientBackground(palette: palette))
             .navigationTitle("設定")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -99,12 +123,11 @@ struct SettingsView: View {
             }
             .padding(14)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(palette.cardElevated)
-            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .glassCard(palette, cornerRadius: 18, elevated: true, interactive: true)
             .overlay(
                 RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .stroke(isSelected ? palette.accent : palette.border,
-                            lineWidth: isSelected ? 2.2 : 0.9)
+                    .stroke(isSelected ? palette.accent : Color.clear,
+                            lineWidth: 2.2)
             )
             .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         }

@@ -10,17 +10,7 @@ struct CardSurface: ViewModifier {
     var elevated: Bool = false
 
     func body(content: Content) -> some View {
-        content
-            .background(elevated ? palette.cardElevated : palette.card)
-            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .stroke(palette.border, lineWidth: palette.isOLED ? 1 : 0.8)
-            )
-            .shadow(
-                color: palette.isDark ? .clear : Color(hex: 0x2563EB).opacity(0.10),
-                radius: 10, x: 0, y: 4
-            )
+        content.glassCard(palette, cornerRadius: cornerRadius, elevated: elevated)
     }
 }
 
@@ -32,6 +22,118 @@ extension View {
     /// 舊名相容（v1 的 cardStyle）
     func cardStyle(_ palette: Palette) -> some View {
         cardSurface(palette)
+    }
+}
+
+// MARK: - Liquid Glass 玻璃表面
+
+/// 統一玻璃外觀（v3）：iOS 26 用真正的 Liquid Glass（.glassEffect），
+/// 舊系統 fallback 毛玻璃材質＋邊框，OLED 純黑模式改深色邊框卡（不發光、省電）。
+/// 呼叫端只用 glassCard / glassPill，不散落 availability 判斷。
+struct GlassSurface: ViewModifier {
+    let palette: Palette
+    var cornerRadius: CGFloat = 18
+    var elevated: Bool = false
+    /// 有 tint 時玻璃帶品牌藍色（選中狀態用），文字改白字
+    var tint: Color? = nil
+    var interactive: Bool = false
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if palette.isOLED {
+            content
+                .background(tint ?? (elevated ? palette.cardElevated : palette.card))
+                .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .stroke(tint == nil ? palette.border : Color.white.opacity(0.25),
+                                lineWidth: 1)
+                )
+        } else if #available(iOS 26, *) {
+            // glassEffect 套在 layout/appearance 之後（呼叫端已先 padding/frame）
+            if let tint {
+                content.glassEffect(.regular.tint(tint).interactive(),
+                                    in: .rect(cornerRadius: cornerRadius))
+            } else if interactive {
+                content.glassEffect(.regular.interactive(),
+                                    in: .rect(cornerRadius: cornerRadius))
+            } else {
+                content.glassEffect(.regular, in: .rect(cornerRadius: cornerRadius))
+            }
+        } else {
+            content
+                .background {
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .fill(.ultraThinMaterial)
+                    if let tint {
+                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                            .fill(tint.opacity(0.55))
+                    }
+                }
+                .overlay(
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                        .stroke(Color.white.opacity(palette.isDark ? 0.22 : 0.65), lineWidth: 1)
+                )
+                .shadow(color: Color(hex: 0x2563EB).opacity(palette.isDark ? 0.18 : 0.12),
+                        radius: 12, x: 0, y: 5)
+        }
+    }
+}
+
+extension View {
+    func glassCard(_ palette: Palette, cornerRadius: CGFloat = 18,
+                   elevated: Bool = false, tint: Color? = nil,
+                   interactive: Bool = false) -> some View {
+        modifier(GlassSurface(palette: palette, cornerRadius: cornerRadius,
+                              elevated: elevated, tint: tint, interactive: interactive))
+    }
+
+    /// 膠囊玻璃（按鈕 / segmented / 浮動控制鈕用）
+    func glassPill(_ palette: Palette, tint: Color? = nil) -> some View {
+        modifier(GlassSurface(palette: palette, cornerRadius: 999,
+                              tint: tint, interactive: true))
+    }
+}
+
+// MARK: - 環境背景（讓玻璃有東西折射）
+
+/// 有色彩的漸層＋柔和光暈背景。淺色是淺藍白、深色是深藍到青藍；
+/// OLED 純黑模式維持純黑，不放光暈。
+struct AmbientBackground: View {
+    let palette: Palette
+
+    var body: some View {
+        ZStack {
+            if palette.isOLED {
+                Color.black
+            } else if palette.isDark {
+                LinearGradient(
+                    colors: [Color(hex: 0x06101F), Color(hex: 0x0A2140), Color(hex: 0x06303F)],
+                    startPoint: .topLeading, endPoint: .bottomTrailing
+                )
+                glow(Color(hex: 0x2563EB), size: 340, x: -130, y: -260, opacity: 0.55)
+                glow(Color(hex: 0x06B6D4), size: 300, x: 150, y: -60, opacity: 0.40)
+                glow(Color(hex: 0x7C3AED), size: 320, x: -110, y: 300, opacity: 0.32)
+            } else {
+                LinearGradient(
+                    colors: [Color(hex: 0xEAF2FF), Color(hex: 0xDCEBFF), Color(hex: 0xE0F7FA)],
+                    startPoint: .topLeading, endPoint: .bottomTrailing
+                )
+                glow(Color(hex: 0x60A5FA), size: 340, x: -130, y: -260, opacity: 0.50)
+                glow(Color(hex: 0x22D3EE), size: 300, x: 150, y: -60, opacity: 0.38)
+                glow(Color(hex: 0xA78BFA), size: 320, x: -110, y: 300, opacity: 0.34)
+            }
+        }
+        .ignoresSafeArea()
+    }
+
+    private func glow(_ color: Color, size: CGFloat, x: CGFloat, y: CGFloat,
+                      opacity: Double) -> some View {
+        Circle()
+            .fill(color.opacity(opacity))
+            .frame(width: size, height: size)
+            .blur(radius: 80)
+            .offset(x: x, y: y)
     }
 }
 

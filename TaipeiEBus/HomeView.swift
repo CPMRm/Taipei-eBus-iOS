@@ -1,4 +1,5 @@
 import SwiftUI
+import CoreLocation
 
 struct HomeView: View {
     @Environment(\.palette) private var palette
@@ -15,16 +16,25 @@ struct HomeView: View {
     @State private var searchGeneration = 0
     @State private var lastSearchedKeyword = ""
     @FocusState private var searchFocused: Bool
+    @State private var navigationPath = NavigationPath()
+    @State private var nearbyStations: [NearbyStation] = []
+    @State private var nearbyLoaded = false
+    @State private var nearbyFailed = false
+    @State private var selectedStation: NearbyStation?
+    @State private var alerts: [AlertEntry] = []
+    @State private var alertsLoaded = false
+    @State private var alertsFailed = false
+    @State private var showAlerts = false
+    @Environment(\.openURL) private var openURL
 
-    private let quickRoutes = ["307", "667", "265", "668"]
+    private let popularRoutes = ["307", "667", "265", "668", "承德幹線", "羅斯福路幹線"]
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $navigationPath) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 22) {
                     header
                     searchCard
-                    quickChips
                     if let errorMessage {
                         errorCard(errorMessage)
                     }
@@ -32,6 +42,9 @@ struct HomeView: View {
                         resultsSection
                     }
                     pinsSection
+                    nearbySection
+                    alertsSection
+                    popularSection
                     favoritesSection
                     if !store.recents.isEmpty {
                         recentsSection
@@ -41,7 +54,7 @@ struct HomeView: View {
                 .padding(.top, 10)
                 .padding(.bottom, 32)
             }
-            .background(palette.background)
+            .background(AmbientBackground(palette: palette))
             .scrollDismissesKeyboard(.interactively)
             .toolbar(.hidden, for: .navigationBar)
             .navigationDestination(for: RouteDestination.self) { destination in
@@ -51,8 +64,24 @@ struct HomeView: View {
             .sheet(isPresented: $showSettings) {
                 SettingsView()
             }
+            .sheet(item: $selectedStation) { station in
+                StationBoardView(station: station) { summary, direction in
+                    // sheet 關閉後再 push 路線頁
+                    Task {
+                        try? await Task.sleep(nanoseconds: 350_000_000)
+                        navigationPath.append(
+                            RouteDestination(summary: summary, initialDirection: direction))
+                    }
+                }
+                .presentationDetents([.large])
+            }
+            .sheet(isPresented: $showAlerts) {
+                alertsSheet
+            }
             .refreshable {
                 await loadPinETA()
+                await loadNearby()
+                await loadAlerts()
             }
             .task(id: keyword) {
                 // 輸入即搜尋：停頓約 400ms 後自動查，空字串清除結果
@@ -69,8 +98,12 @@ struct HomeView: View {
                 if Task.isCancelled { return }
                 await search()
             }
+            .task(id: locationKey) {
+                await loadNearby()
+            }
             .task {
                 locationManager.requestIfNeeded()
+                await loadAlerts()
                 await loadPinETA()
                 // 通勤卡片 ETA 每 15 秒更新（與路線頁一致）
                 while !Task.isCancelled {
@@ -96,11 +129,14 @@ struct HomeView: View {
                         radius: 10, x: 0, y: 5)
 
             VStack(alignment: .leading, spacing: 2) {
+                Text(greetingText)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(palette.accent)
                 Text("雙北公車")
                     .font(.title.weight(.heavy))
                     .foregroundStyle(palette.primaryText)
-                Text("即時到站 · 臺北 / 新北")
-                    .font(.subheadline)
+                Text(todayText)
+                    .font(.footnote)
                     .foregroundStyle(palette.secondaryText)
             }
 
@@ -113,9 +149,7 @@ struct HomeView: View {
                     .font(.body.weight(.semibold))
                     .foregroundStyle(palette.accent)
                     .frame(width: 46, height: 46)
-                    .background(palette.cardElevated)
-                    .clipShape(Circle())
-                    .overlay(Circle().stroke(palette.border, lineWidth: 1))
+                    .glassPill(palette)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("設定")
@@ -187,40 +221,257 @@ struct HomeView: View {
         )
     }
 
-    private var quickChips: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 9) {
-                Text("熱門")
-                    .font(.caption.weight(.bold))
-                    .foregroundStyle(palette.secondaryText)
-                ForEach(quickRoutes, id: \.self) { route in
+    // MARK: 熱門路線磚格
+
+    private var popularSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            SectionHeader(title: "熱門路線", systemImage: "flame.fill", palette: palette)
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 12),
+                                GridItem(.flexible(), spacing: 12),
+                                GridItem(.flexible(), spacing: 12)],
+                      spacing: 12) {
+                ForEach(popularRoutes, id: \.self) { route in
                     Button {
                         keyword = route
                         searchFocused = false
                     } label: {
-                        HStack(spacing: 5) {
+                        VStack(spacing: 7) {
                             Image(systemName: "bus.fill")
-                                .font(.caption2.weight(.bold))
+                                .font(.body.weight(.bold))
+                                .foregroundStyle(palette.accent)
                             Text(route)
                                 .font(.subheadline.weight(.bold))
+                                .foregroundStyle(palette.primaryText)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.75)
                         }
-                        .foregroundStyle(keyword == route ? Color.white : palette.accent)
-                        .padding(.horizontal, 14)
-                        .frame(minHeight: 38)
-                        .background {
-                            if keyword == route {
-                                Capsule().fill(palette.brandGradient)
-                            } else {
-                                Capsule().fill(palette.chip)
-                            }
-                        }
-                        .overlay(Capsule().stroke(palette.border, lineWidth: keyword == route ? 0 : 0.8))
+                        .frame(maxWidth: .infinity, minHeight: 72)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .glassCard(palette, cornerRadius: 18, interactive: true)
                     .accessibilityLabel("搜尋 \(route) 路線")
                 }
             }
-            .padding(.vertical, 2)
+        }
+    }
+
+    // MARK: 附近站牌
+
+    private var locationKey: String {
+        guard let location = locationManager.location else {
+            return locationManager.isDenied ? "denied" : "none"
+        }
+        // 位置移動約 100m 以上才重查，避免 GPS 抖動一直打 API
+        return String(format: "%.3f,%.3f",
+                      location.coordinate.latitude, location.coordinate.longitude)
+    }
+
+    private var nearbySection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            SectionHeader(title: "附近站牌", systemImage: "location.fill",
+                          trailing: nearbyStations.isEmpty ? nil : "點站牌看各路線到站",
+                          palette: palette)
+            if locationManager.isDenied {
+                HStack(spacing: 14) {
+                    Image(systemName: "location.slash.fill")
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(palette.accent)
+                        .frame(width: 48, height: 48)
+                        .background(palette.accentSoft)
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("開啟定位看附近站牌")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(palette.primaryText)
+                        Text("允許定位後，這裡會列出你附近的站牌與各路線到站時間。")
+                            .font(.footnote)
+                            .foregroundStyle(palette.secondaryText)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 0)
+                    Button("開啟") {
+                        if let url = URL(string: UIApplication.openSettingsURLString) {
+                            openURL(url)
+                        }
+                    }
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 16)
+                    .frame(minHeight: 44)
+                    .background(palette.brandGradient)
+                    .clipShape(Capsule())
+                }
+                .padding(16)
+                .glassCard(palette, cornerRadius: 20)
+            } else if !nearbyLoaded {
+                HStack(spacing: 12) {
+                    ProgressView().tint(palette.accent)
+                    Text("尋找附近站牌中…")
+                        .font(.subheadline)
+                        .foregroundStyle(palette.secondaryText)
+                    Spacer()
+                }
+                .padding(18)
+                .glassCard(palette, cornerRadius: 20)
+            } else if nearbyStations.isEmpty {
+                EmptyHintCard(systemImage: "mappin.slash",
+                              title: nearbyFailed ? "附近站牌載入失敗" : "附近 1 公里內沒有站牌",
+                              message: nearbyFailed ? "下拉重新整理再試一次。"
+                                                    : "你可能不在雙北範圍內，先用搜尋找路線吧。",
+                              palette: palette)
+            } else {
+                ForEach(nearbyStations) { station in
+                    nearbyCard(station)
+                }
+            }
+        }
+    }
+
+    private func nearbyCard(_ station: NearbyStation) -> some View {
+        Button {
+            selectedStation = station
+        } label: {
+            VStack(alignment: .leading, spacing: 9) {
+                HStack(spacing: 10) {
+                    Image(systemName: "mappin.circle.fill")
+                        .font(.title3.weight(.bold))
+                        .foregroundStyle(palette.accent)
+                    Text(station.name)
+                        .font(.body.weight(.bold))
+                        .foregroundStyle(palette.primaryText)
+                        .lineLimit(1)
+                    CityTag(city: station.city, palette: palette)
+                    Spacer(minLength: 4)
+                    Text(station.distanceText)
+                        .font(.footnote.weight(.bold))
+                        .foregroundStyle(palette.accent)
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(palette.secondaryText)
+                }
+                if !station.routeNames.isEmpty {
+                    HStack(spacing: 6) {
+                        ForEach(Array(station.routeNames.prefix(5)), id: \.self) { route in
+                            Text(route)
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(palette.accent)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(palette.accentSoft)
+                                .clipShape(Capsule())
+                        }
+                        if station.routeNames.count > 5 {
+                            Text("+\(station.routeNames.count - 5)")
+                                .font(.caption.weight(.bold))
+                                .foregroundStyle(palette.secondaryText)
+                        }
+                    }
+                }
+            }
+            .padding(15)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .glassCard(palette, cornerRadius: 18, interactive: true)
+        .accessibilityLabel("\(station.name)，距離約 \(station.distanceText)，點按看各路線到站")
+    }
+
+    // MARK: 營運通告摘要
+
+    private var alertsSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            SectionHeader(title: "營運通告", systemImage: "megaphone.fill", palette: palette)
+            if !alertsLoaded {
+                HStack(spacing: 12) {
+                    ProgressView().tint(palette.accent)
+                    Text("確認營運狀況中…")
+                        .font(.subheadline)
+                        .foregroundStyle(palette.secondaryText)
+                    Spacer()
+                }
+                .padding(18)
+                .glassCard(palette, cornerRadius: 20)
+            } else if alertsFailed {
+                EmptyHintCard(systemImage: "megaphone",
+                              title: "營運通告暫時無法取得",
+                              message: "下拉重新整理再試一次。",
+                              palette: palette)
+            } else if alerts.isEmpty {
+                HStack(spacing: 12) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.title3.weight(.bold))
+                        .foregroundStyle(Color(hex: 0x16A34A))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("目前營運正常")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(palette.primaryText)
+                        Text("雙北公車沒有生效中的營運通告")
+                            .font(.footnote)
+                            .foregroundStyle(palette.secondaryText)
+                    }
+                    Spacer()
+                }
+                .padding(16)
+                .glassCard(palette, cornerRadius: 20)
+            } else {
+                Button {
+                    showAlerts = true
+                } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.title3.weight(.bold))
+                            .foregroundStyle(palette.warning)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("\(alerts.count) 則營運通告生效中")
+                                .font(.subheadline.weight(.bold))
+                                .foregroundStyle(palette.primaryText)
+                            Text(alerts.first?.Title ?? "")
+                                .font(.footnote)
+                                .foregroundStyle(palette.secondaryText)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 4)
+                        Text("查看")
+                            .font(.footnote.weight(.bold))
+                            .foregroundStyle(palette.accent)
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(palette.secondaryText)
+                    }
+                    .padding(16)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .glassCard(palette, cornerRadius: 20, interactive: true)
+            }
+        }
+    }
+
+    private var alertsSheet: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    ForEach(alerts) { alert in
+                        WarningCard(systemImage: "exclamationmark.triangle.fill",
+                                    title: alert.Title ?? "營運通告",
+                                    message: alert.Description ?? "",
+                                    palette: palette)
+                    }
+                }
+                .padding(18)
+            }
+            .background(AmbientBackground(palette: palette))
+            .navigationTitle("營運通告")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { showAlerts = false }
+                        .fontWeight(.bold)
+                }
+            }
         }
     }
 
@@ -446,6 +697,64 @@ struct HomeView: View {
             errorMessage = (error as? LocalizedError)?.errorDescription ?? "搜尋失敗，請稍後再試"
             isSearching = false
         }
+    }
+
+    private var greetingText: String {
+        let hour = Calendar.current.component(.hour, from: Date())
+        switch hour {
+        case 5..<11: return "早安"
+        case 11..<14: return "午安"
+        case 14..<18: return "下午好"
+        case 18..<23: return "晚安"
+        default: return "夜深了"
+        }
+    }
+
+    private var todayText: String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_TW")
+        formatter.dateFormat = "M月d日 EEEE"
+        return formatter.string(from: Date()) + " · 即時到站"
+    }
+
+    private func loadNearby() async {
+        guard let location = locationManager.location else { return }
+        nearbyFailed = false
+        do {
+            var found = try await APIClient.shared.nearbyStations(
+                latitude: location.coordinate.latitude,
+                longitude: location.coordinate.longitude,
+                radius: 500)
+            if found.isEmpty {
+                found = try await APIClient.shared.nearbyStations(
+                    latitude: location.coordinate.latitude,
+                    longitude: location.coordinate.longitude,
+                    radius: 1000)
+            }
+            nearbyStations = Array(found.prefix(5))
+        } catch {
+            nearbyStations = []
+            nearbyFailed = true
+        }
+        nearbyLoaded = true
+    }
+
+    private func loadAlerts() async {
+        async let taipei = APIClient.shared.alerts(city: .taipei)
+        async let newTaipei = APIClient.shared.alerts(city: .newTaipei)
+        let taipeiResult = try? await taipei
+        let newTaipeiResult = try? await newTaipei
+        if taipeiResult == nil && newTaipeiResult == nil {
+            alertsFailed = true
+            alerts = []
+        } else {
+            alertsFailed = false
+            var seen = Set<String>()
+            alerts = ((taipeiResult ?? []) + (newTaipeiResult ?? []))
+                .filter { $0.isActiveNow }
+                .filter { seen.insert($0.id + ($0.Title ?? "")).inserted }
+        }
+        alertsLoaded = true
     }
 
     private func loadPinETA() async {

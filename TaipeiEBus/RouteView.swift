@@ -204,7 +204,7 @@ struct RouteView: View {
                 .padding(.top, 12)
                 .padding(.bottom, 32)
             }
-            .background(palette.background)
+            .background(AmbientBackground(palette: palette))
             .navigationTitle("\(summary.routeName) · \(summary.city.displayName)")
             .navigationBarTitleDisplayMode(.inline)
             .refreshable {
@@ -318,15 +318,9 @@ struct RouteView: View {
                     }
                     .foregroundStyle(isSelected ? Color.white : palette.secondaryText)
                     .frame(maxWidth: .infinity, minHeight: 48)
-                    .background {
-                        if isSelected {
-                            Capsule().fill(palette.brandGradient)
-                        } else {
-                            Capsule().fill(palette.chip)
-                        }
-                    }
-                    .overlay(Capsule().stroke(palette.border, lineWidth: isSelected ? 0 : 0.8))
                     .contentShape(Capsule())
+                    .glassPill(palette, tint: isSelected ? palette.accentDeep : nil)
+                    .opacity(isSelected ? 1 : 0.85)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("往\(viewModel.destinationName(for: dir))方向")
@@ -334,7 +328,7 @@ struct RouteView: View {
             }
         }
         .padding(5)
-        .cardSurface(palette, cornerRadius: 30)
+        .glassPill(palette)
     }
 
     // MARK: 地圖卡
@@ -363,28 +357,46 @@ struct RouteView: View {
                 }
                 .frame(height: 250)
 
-                Button {
-                    selectedStopID = nil
-                    focusCoordinate = nil
-                    fitRequest += 1
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "arrow.up.left.and.arrow.down.right")
-                            .font(.caption.weight(.bold))
-                        Text("顯示全路線")
-                            .font(.caption.weight(.bold))
+                VStack(alignment: .trailing, spacing: 10) {
+                    Button {
+                        // 定位到使用者位置（約 500m 範圍）
+                        if let location = locationManager.location {
+                            selectedStopID = nil
+                            focusCoordinate = location.coordinate
+                            focusRequest += 1
+                        } else {
+                            locationManager.requestIfNeeded()
+                        }
+                    } label: {
+                        Image(systemName: "location.fill")
+                            .font(.body.weight(.bold))
+                            .foregroundStyle(palette.accent)
+                            .frame(width: 44, height: 44)
+                            .glassPill(palette)
                     }
-                    .foregroundStyle(palette.accent)
-                    .padding(.horizontal, 12)
-                    .frame(minHeight: 40)
-                    .background(palette.cardElevated.opacity(0.94))
-                    .clipShape(Capsule())
-                    .overlay(Capsule().stroke(palette.border, lineWidth: 1))
-                    .shadow(color: .black.opacity(0.18), radius: 6, x: 0, y: 2)
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("定位到我的位置")
+
+                    Button {
+                        selectedStopID = nil
+                        focusCoordinate = nil
+                        fitRequest += 1
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "arrow.up.left.and.arrow.down.right")
+                                .font(.caption.weight(.bold))
+                            Text("顯示全路線")
+                                .font(.caption.weight(.bold))
+                        }
+                        .foregroundStyle(palette.accent)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 40)
+                        .glassPill(palette)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("顯示全路線範圍")
                 }
-                .buttonStyle(.plain)
                 .padding(10)
-                .accessibilityLabel("顯示全路線範圍")
             }
             .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
 
@@ -732,7 +744,7 @@ struct VehicleDetailView: View {
                 }
                 .padding(18)
             }
-            .background(palette.background)
+            .background(AmbientBackground(palette: palette))
             .navigationTitle("車輛資訊")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

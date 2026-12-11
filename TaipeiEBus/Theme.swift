@@ -22,7 +22,7 @@ enum AppearanceMode: String, CaseIterable, Identifiable {
         case .system: return "依 iPhone 的外觀設定自動切換"
         case .light: return "白卡片＋品牌藍，和網站版一致"
         case .dark: return "深藍灰卡片，夜間柔和不刺眼"
-        case .oled: return "背景純黑 #000000，卡片極深藍灰保留層次"
+        case .oled: return "背景純黑 #000000 省電，卡片深色邊框（非玻璃）"
         }
     }
 

@@ -61,6 +61,11 @@ final class UserStore: ObservableObject {
 final class LocationManager: NSObject, ObservableObject {
     @Published var location: CLLocation?
     @Published var authorized = false
+    @Published var authorizationStatus: CLAuthorizationStatus = .notDetermined
+
+    var isDenied: Bool {
+        authorizationStatus == .denied || authorizationStatus == .restricted
+    }
 
     private let manager = CLLocationManager()
 
@@ -71,6 +76,7 @@ final class LocationManager: NSObject, ObservableObject {
     }
 
     func requestIfNeeded() {
+        authorizationStatus = manager.authorizationStatus
         switch manager.authorizationStatus {
         case .notDetermined:
             manager.requestWhenInUseAuthorization()
@@ -86,6 +92,7 @@ final class LocationManager: NSObject, ObservableObject {
 extension LocationManager: CLLocationManagerDelegate {
     nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
         Task { @MainActor in
+            authorizationStatus = manager.authorizationStatus
             switch manager.authorizationStatus {
             case .authorizedWhenInUse, .authorizedAlways:
                 authorized = true
