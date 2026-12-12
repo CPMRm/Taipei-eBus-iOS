@@ -15,6 +15,10 @@ struct RouteMapView: View {
     /// 點站牌列要放大置中的座標與計數
     var focusCoordinate: CLLocationCoordinate2D? = nil
     var focusRequest: Int = 0
+    /// 車輛位置為上一份保留資料（這次刷新回空）時標記半透明
+    var vehiclesStale: Bool = false
+    /// 地圖放大時可視範圍外的車輛數變化回報（整合進「顯示全路線」鈕提示）
+    var onOffscreenVehicleCountChange: ((Int) -> Void)? = nil
     var onVehicleTap: (VehiclePosition) -> Void
     /// 點地圖站牌標記選取該站（與點站牌列雙向連動）
     var onStopTap: ((BusStop) -> Void)? = nil
@@ -24,6 +28,11 @@ struct RouteMapView: View {
     /// 地圖夠近（span 緯度差 < 0.02）時顯示每個站名標籤；
     /// 只在跨越門檻時改變狀態，避免 camera 每幀變化都重建標記
     @State private var showStopLabels = false
+    /// 最近一次 camera 可視範圍（判斷車輛是否在畫面外）；
+    /// 只在變化夠明顯時更新，避免 camera 每幀都重建標記
+    @State private var visibleRegion: MKCoordinateRegion?
+    /// 上次回報的畫面外車數，避免重複 callback 造成父層重繪
+    @State private var reportedOffscreenCount = -1
 
     var body: some View {
         Map(position: $camera) {
@@ -69,9 +78,11 @@ struct RouteMapView: View {
                                     .foregroundStyle(.white)
                                     .clipShape(RoundedRectangle(cornerRadius: 5))
                             }
+                            // 保留上一份位置時半透明，表示位置更新中
+                            .opacity(vehiclesStale ? 0.55 : 1)
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel("車輛 \(vehicle.plate)，點按查看資訊")
+                        .accessibilityLabel("車輛 \(vehicle.plate)\(vehiclesStale ? "，位置更新中" : "")，點按查看資訊")
                     }
                     .annotationTitles(.hidden)
                 }
@@ -84,6 +95,16 @@ struct RouteMapView: View {
             let shouldShow = context.region.span.latitudeDelta < 0.02
             if shouldShow != showStopLabels {
                 showStopLabels = shouldShow
+            }
+            if regionChangedSignificantly(context.region) {
+                visibleRegion = context.region
+                reportOffscreenVehicleCount(region: context.region)
+            }
+        }
+        .onChange(of: vehiclesSignature) { _, _ in
+            // 15 秒刷新車輛位置後，用目前可視範圍重算畫面外車數
+            if let visibleRegion {
+                reportOffscreenVehicleCount(region: visibleRegion)
             }
         }
         .overlay {
@@ -104,6 +125,53 @@ struct RouteMapView: View {
         .task(id: focusRequest) {
             guard focusRequest > 0, let focusCoordinate else { return }
             focusCamera(on: focusCoordinate)
+        }
+    }
+
+    /// 車輛清單簽章（車牌＋座標），變化時重算畫面外車數
+    private var vehiclesSignature: String {
+        vehicles.map { vehicle in
+            let coord = vehicle.coordinate
+            return "\(vehicle.id):\(coord?.latitude ?? 0),\(coord?.longitude ?? 0)"
+        }.joined(separator: "|")
+    }
+
+    private func regionChangedSignificantly(_ region: MKCoordinateRegion) -> Bool {
+        guard let old = visibleRegion else { return true }
+        let latMoved = abs(region.center.latitude - old.center.latitude)
+        let lonMoved = abs(region.center.longitude - old.center.longitude)
+        let spanRatio = region.span.latitudeDelta / max(old.span.latitudeDelta, 0.000_001)
+        return latMoved > old.span.latitudeDelta * 0.02
+            || lonMoved > old.span.longitudeDelta * 0.02
+            || spanRatio > 1.02 || spanRatio < 0.98
+    }
+
+    /// 計算目前方向車輛有幾輛在可視範圍外並回報父層。
+    /// 只在地圖放大（可視範圍明顯小於全路線範圍）時才算，
+    /// 全景時車本來就該看得到，不顯示提示。
+    private func reportOffscreenVehicleCount(region: MKCoordinateRegion) {
+        let coords = stops.compactMap { $0.coordinate }
+        guard coords.count > 1 else { return }
+        let routeLatSpan = (coords.map { $0.latitude }.max() ?? 0)
+            - (coords.map { $0.latitude }.min() ?? 0)
+        let routeLonSpan = (coords.map { $0.longitude }.max() ?? 0)
+            - (coords.map { $0.longitude }.min() ?? 0)
+        let isZoomedIn = region.span.latitudeDelta < routeLatSpan * 0.9
+            || region.span.longitudeDelta < routeLonSpan * 0.9
+        var count = 0
+        if isZoomedIn {
+            let minLat = region.center.latitude - region.span.latitudeDelta / 2
+            let maxLat = region.center.latitude + region.span.latitudeDelta / 2
+            let minLon = region.center.longitude - region.span.longitudeDelta / 2
+            let maxLon = region.center.longitude + region.span.longitudeDelta / 2
+            count = vehicles.compactMap { $0.coordinate }.filter { coord in
+                coord.latitude < minLat || coord.latitude > maxLat
+                    || coord.longitude < minLon || coord.longitude > maxLon
+            }.count
+        }
+        if count != reportedOffscreenCount {
+            reportedOffscreenCount = count
+            onOffscreenVehicleCountChange?(count)
         }
     }
 

@@ -16,8 +16,13 @@ final class RouteViewModel: ObservableObject {
     @Published var isLoading = false
     @Published var errorMessage: String?
     @Published var lastUpdated: Date?
+    /// 車輛清單這次回空、暫時保留上一份位置顯示中（地圖標記半透明＋提示）
+    @Published var vehiclesStale = false
 
     private var routeID: String?
+    /// 連續回空陣列的次數（防 TDX GPS 單筆掉線造成標記閃爍消失）
+    private var emptyVehicleStreak = 0
+    private var emptyETAStreak = 0
 
     init(summary: RouteSummary) {
         self.summary = summary
@@ -54,6 +59,16 @@ final class RouteViewModel: ObservableObject {
             || etaEntries.contains {
                 ($0.Direction ?? 0) == dir && ($0.StopStatus ?? 0) == 0 && $0.EstimateTime != nil
             }
+    }
+
+    /// ETA 是否顯示舊車輛所在方向仍有車在跑（正常營運且有預估時間）。
+    /// 車輛清單回空時用來判斷是 GPS 掉線還是真的沒車。
+    private var etaIndicatesBusRunning: Bool {
+        let vehicleDirections = Set(vehicles.map { $0.Direction ?? 0 })
+        return etaEntries.contains {
+            vehicleDirections.contains($0.Direction ?? 0)
+                && ($0.StopStatus ?? 0) == 0 && $0.EstimateTime != nil
+        }
     }
 
     func load(initialDirection: Int?) async {
@@ -132,11 +147,37 @@ final class RouteViewModel: ObservableObject {
         // 不要整體失敗讓畫面空白
         let etaResult = try? await etaTask
         let vehicleResult = try? await vehicleTask
+        // 防閃爍：TDX GPS 偶爾單筆掉線，成功回空陣列不代表真的沒車。
+        // ETA 回空但舊資料非空時保留一週期，連續兩次空才真的清空，
+        // 避免站牌時間閃一下消失。
         if let etaResult {
-            etaEntries = etaResult
+            if !etaResult.isEmpty {
+                etaEntries = etaResult
+                emptyETAStreak = 0
+            } else if !etaEntries.isEmpty && emptyETAStreak < 1 {
+                emptyETAStreak += 1
+            } else {
+                etaEntries = []
+                emptyETAStreak = 0
+            }
         }
+        // 車輛回空但舊位置非空、且 ETA 顯示舊車輛所在方向仍有車在跑時，
+        // 保留上一份位置（標記半透明＋「位置更新中」提示）；
+        // 連續兩次回空（約 30 秒）才真的清空。
         if let vehicleResult {
-            vehicles = vehicleResult
+            if !vehicleResult.isEmpty {
+                vehicles = vehicleResult
+                emptyVehicleStreak = 0
+                vehiclesStale = false
+            } else if !vehicles.isEmpty && emptyVehicleStreak < 1
+                        && etaIndicatesBusRunning {
+                emptyVehicleStreak += 1
+                vehiclesStale = true
+            } else {
+                vehicles = []
+                emptyVehicleStreak = 0
+                vehiclesStale = false
+            }
         }
         if etaResult != nil || vehicleResult != nil {
             lastUpdated = Date()
@@ -171,6 +212,8 @@ struct RouteView: View {
     @State private var focusRequest = 0
     @State private var fitRequest = 0
     @State private var mapVisible = false
+    /// 地圖放大時目前方向在可視範圍外的車輛數（整合進「顯示全路線」鈕提示）
+    @State private var offscreenVehicleCount = 0
 
     init(summary: RouteSummary, initialDirection: Int? = nil) {
         self.summary = summary
@@ -355,7 +398,13 @@ struct RouteView: View {
                     fitKey: "\(summary.id)|\(viewModel.direction)",
                     fitRequest: fitRequest,
                     focusCoordinate: focusCoordinate,
-                    focusRequest: focusRequest
+                    focusRequest: focusRequest,
+                    vehiclesStale: viewModel.vehiclesStale,
+                    onOffscreenVehicleCountChange: { count in
+                        if offscreenVehicleCount != count {
+                            offscreenVehicleCount = count
+                        }
+                    }
                 ) { vehicle in
                     selectedVehicle = vehicle
                 } onStopTap: { stop in
@@ -393,9 +442,13 @@ struct RouteView: View {
                         fitRequest += 1
                     } label: {
                         HStack(spacing: 5) {
-                            Image(systemName: "arrow.up.left.and.arrow.down.right")
+                            Image(systemName: offscreenVehicleCount > 0
+                                  ? "bus.fill"
+                                  : "arrow.up.left.and.arrow.down.right")
                                 .font(.caption.weight(.bold))
-                            Text("顯示全路線")
+                            Text(offscreenVehicleCount > 0
+                                 ? "\(offscreenVehicleCount) 輛車在畫面外・顯示全路線"
+                                 : "顯示全路線")
                                 .font(.caption.weight(.bold))
                         }
                         .foregroundStyle(palette.accent)
@@ -404,7 +457,9 @@ struct RouteView: View {
                         .glassPill(palette)
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("顯示全路線範圍")
+                    .accessibilityLabel(offscreenVehicleCount > 0
+                                        ? "\(offscreenVehicleCount) 輛車在畫面外，顯示全路線範圍"
+                                        : "顯示全路線範圍")
                 }
                 .padding(10)
             }
@@ -446,11 +501,12 @@ struct RouteView: View {
     }
 
     private var mapFooterText: String {
+        let staleHint = viewModel.vehiclesStale ? " · 車輛位置更新中" : ""
         if let selectedStopID,
            let stop = viewModel.stops.first(where: { $0.id == selectedStopID }) {
-            return "已定位到「\(stop.name)」"
+            return "已定位到「\(stop.name)」\(staleHint)"
         }
-        return "往\(viewModel.destinationName(for: viewModel.direction)) · 點站牌可在地圖上定位"
+        return "往\(viewModel.destinationName(for: viewModel.direction)) · 點站牌可在地圖上定位\(staleHint)"
     }
 
     // MARK: 站牌時間軸
