@@ -10,6 +10,8 @@ struct StationBoardView: View {
     @Environment(\.palette) private var palette
     @Environment(\.dismiss) private var dismiss
     @State private var entries: [ETAEntry] = []
+    /// 首頁還沒推導完就點進來時，看板自己補推導的方向標示
+    @State private var derivedDirectionLabel: String?
     @State private var isLoading = true
     @State private var lastUpdated: Date?
 
@@ -77,6 +79,11 @@ struct StationBoardView: View {
             }
             .refreshable { await load() }
             .task {
+                if station.directionLabel == nil {
+                    derivedDirectionLabel = await APIClient.shared.directionLabel(for: station)
+                }
+            }
+            .task {
                 await load()
                 while !Task.isCancelled {
                     try? await Task.sleep(nanoseconds: 15_000_000_000)
@@ -101,13 +108,25 @@ struct StationBoardView: View {
                     .foregroundStyle(palette.primaryText)
                     .lineLimit(1)
                 HStack(spacing: 7) {
-                    CityTag(city: station.city, palette: palette)
+                    CityTag(city: station.city, palette: palette, labelOverride: station.cityLabel)
                     Text("距離約 \(station.distanceText)")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(palette.secondaryText)
                     Text("\(station.routeNames.count) 條路線")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(palette.secondaryText)
+                }
+                // 方向標示與首頁一致：往<終點> 優先，推導不到退回地址
+                if let directionText = station.directionLabel ?? derivedDirectionLabel ?? station.cleanAddress {
+                    HStack(spacing: 5) {
+                        Image(systemName: "signpost.right.fill")
+                            .font(.caption.weight(.bold))
+                        Text(directionText)
+                            .font(.footnote.weight(.semibold))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle((station.directionLabel ?? derivedDirectionLabel) != nil
+                                     ? palette.accent : palette.secondaryText)
                 }
             }
             Spacer(minLength: 0)
@@ -121,7 +140,8 @@ struct StationBoardView: View {
         let routeName = entry.RouteName?.text ?? ""
         return Button {
             onSelectRoute(
-                RouteSummary(routeName: routeName, cityRaw: station.cityRaw,
+                RouteSummary(routeName: routeName,
+                             cityRaw: entry.sourceCityRaw ?? station.cityRaw(forRoute: routeName),
                              departure: "", destination: entry.DestinationStopName?.text ?? ""),
                 entry.Direction
             )
@@ -172,7 +192,8 @@ struct StationBoardView: View {
             ForEach(station.routeNames, id: \.self) { routeName in
                 Button {
                     onSelectRoute(
-                        RouteSummary(routeName: routeName, cityRaw: station.cityRaw,
+                        RouteSummary(routeName: routeName,
+                                     cityRaw: station.cityRaw(forRoute: routeName),
                                      departure: "", destination: ""),
                         nil
                     )

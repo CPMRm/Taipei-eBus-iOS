@@ -270,9 +270,11 @@ struct SectionHeader: View {
 struct CityTag: View {
     let city: City
     let palette: Palette
+    /// 跨市合併站牌顯示「雙北」
+    var labelOverride: String?
 
     var body: some View {
-        Text(city.displayName)
+        Text(labelOverride ?? city.displayName)
             .font(.caption2.weight(.semibold))
             .foregroundStyle(palette.accent)
             .padding(.horizontal, 7)

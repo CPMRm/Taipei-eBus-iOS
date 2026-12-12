@@ -85,8 +85,10 @@ final class RouteViewModel: ObservableObject {
             errorMessage = (error as? LocalizedError)?.errorDescription ?? "載入路線失敗，請稍後再試"
             return
         }
-        await loadAuxiliary()
+        // 先即時 ETA／車輛讓主畫面出來，Shape/Alert/Schedule 輔助資料
+        // 之後在背景補（失敗不擋），也避免一進頁面就同時打一堆請求觸發 429
         await refreshLive(autoSwitchDirection: initialDirection == nil)
+        Task { await loadAuxiliary() }
     }
 
     /// Shape / Alert / Schedule 為輔助資料，失敗不擋主畫面
@@ -124,11 +126,19 @@ final class RouteViewModel: ObservableObject {
     }
 
     func refreshLive(autoSwitchDirection: Bool) async {
-        do {
-            async let etaTask = APIClient.shared.eta(routeName: summary.routeName, city: summary.city)
-            async let vehicleTask = APIClient.shared.vehicles(routeName: summary.routeName, city: summary.city)
-            etaEntries = try await etaTask
-            vehicles = try await vehicleTask
+        async let etaTask = APIClient.shared.eta(routeName: summary.routeName, city: summary.city)
+        async let vehicleTask = APIClient.shared.vehicles(routeName: summary.routeName, city: summary.city)
+        // ETA 與車輛各自獨立：一個失敗（例如 429）保留另一個成功的資料，
+        // 不要整體失敗讓畫面空白
+        let etaResult = try? await etaTask
+        let vehicleResult = try? await vehicleTask
+        if let etaResult {
+            etaEntries = etaResult
+        }
+        if let vehicleResult {
+            vehicles = vehicleResult
+        }
+        if etaResult != nil || vehicleResult != nil {
             lastUpdated = Date()
             errorMessage = nil
             // 搜尋後自動切換到有車方向（只在初次載入判斷，與網站一致）
@@ -138,10 +148,10 @@ final class RouteViewModel: ObservableObject {
                     direction = other
                 }
             }
-        } catch {
-            if etaEntries.isEmpty {
-                errorMessage = (error as? LocalizedError)?.errorDescription ?? "即時資料載入失敗"
-            }
+        } else if etaEntries.isEmpty && vehicles.isEmpty {
+            // 兩邊都失敗且沒有舊資料可顯示：友善訊息＋保留重新載入按鈕
+            // （快取只存成功回應，重試會真的重打）
+            errorMessage = "資料來源忙碌中，已自動重試仍無回應，請稍候再按重新載入"
         }
     }
 }

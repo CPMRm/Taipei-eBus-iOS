@@ -92,6 +92,8 @@ struct ETAEntry: Decodable {
     var StopStatus: Int?
     var NextBusTime: String?
     var PlateNumb: String?
+    /// 前端標記的資料來源城市（TDX 回傳無此欄位；跨市合併看板用）
+    var sourceCityRaw: String?
 
     /// 與網站一致的狀態文字對應
     var displayText: String {
@@ -287,6 +289,8 @@ struct FlexibleName: Decodable, Hashable {
 
 /// TDX Station（站位）：一個站位含多個站牌（不同路線/方向）
 struct StationStop: Decodable, Hashable {
+    /// 前端標記的資料來源城市（TDX 回傳無此欄位；跨市合併用）
+    var sourceCityRaw: String?
     var StopUID: String?
     var StopID: String?
     var StopName: FlexibleName?
@@ -308,11 +312,66 @@ struct NearbyStation: Identifiable, Hashable {
     var stationID: String
     var name: String
     var cityRaw: String
+    /// 跨市合併後涵蓋的城市（同 StationID 在臺北＋新北都有資料時為兩者）
+    var cityRaws: [String] = []
     var distance: Double
     var stops: [StationStop]
+    /// 站牌地址（StationAddress 原文，可能含「(向東)」之類方位括號）
+    var address: String? = nil
+    /// 方向標示「往<終點>」，由經過路線站序非同步推導後填入；推導前/失敗為 nil
+    var directionLabel: String? = nil
+
+    /// 去掉方位括號後的地址本體（不顯示往東往西）；無地址或清完為空回 nil
+    var cleanAddress: String? {
+        guard let address else { return nil }
+        var result = ""
+        var depth = 0
+        var segment = ""
+        for character in address {
+            if character == "(" || character == "（" {
+                if depth == 0 { segment = "" }
+                depth += 1
+                continue
+            }
+            if character == ")" || character == "）" {
+                if depth > 0 {
+                    depth -= 1
+                    if depth == 0 {
+                        // 括號內容是方位說明就整段丟掉，其他括號內容保留
+                        let isDirectionNote = segment.contains("向")
+                            || ["東行", "西行", "南行", "北行"].contains(segment)
+                        if !isDirectionNote {
+                            result += "(\(segment))"
+                        }
+                    }
+                    continue
+                }
+            }
+            if depth > 0 {
+                segment.append(character)
+            } else {
+                result.append(character)
+            }
+        }
+        let trimmed = result.trimmingCharacters(in: .whitespaces)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    /// 顯示用方向標示：優先「往<終點>」，推導不到退回地址，都沒有就不顯示
+    var directionText: String? {
+        directionLabel ?? cleanAddress
+    }
 
     var city: City { City(rawValue: cityRaw) ?? .taipei }
-    var id: String { "\(cityRaw)|\(stationID)" }
+    /// 同一實體站牌跨市只出現一列：以 StationID 為唯一鍵
+    var id: String { stationID }
+    var isCrossCity: Bool { Set(cityRaws).count > 1 }
+    var cityLabel: String { isCrossCity ? "雙北" : city.displayName }
+
+    /// 某路線的資料來源城市（點看板班次時用對的城市載入路線）
+    func cityRaw(forRoute routeName: String) -> String {
+        stops.first { $0.RouteName?.text == routeName }?.sourceCityRaw ?? cityRaw
+    }
 
     /// 經過路線（去重、排序）
     var routeNames: [String] {

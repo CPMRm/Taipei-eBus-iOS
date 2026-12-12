@@ -18,6 +18,8 @@ struct HomeView: View {
     @FocusState private var searchFocused: Bool
     @State private var navigationPath = NavigationPath()
     @State private var nearbyStations: [NearbyStation] = []
+    /// 站牌方向標示「往<終點>」（stationID → 標示），非同步推導後補上
+    @State private var directionLabels: [String: String] = [:]
     @State private var nearbyLoaded = false
     @State private var nearbyFailed = false
     @State private var selectedStation: NearbyStation?
@@ -25,26 +27,30 @@ struct HomeView: View {
     @State private var alertsLoaded = false
     @State private var alertsFailed = false
     @State private var showAlerts = false
+    @State private var popularLoadingRoute: String?
     @Environment(\.openURL) private var openURL
 
     private let popularRoutes = ["307", "667", "265", "668", "承德幹線", "羅斯福路幹線"]
 
     var body: some View {
         NavigationStack(path: $navigationPath) {
+          ScrollViewReader { proxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: 22) {
                     header
                     searchCard
                     if let errorMessage {
                         errorCard(errorMessage)
+                            .id("searchError")
                     }
                     if isSearching || hasSearched {
                         resultsSection
+                            .id("searchResults")
                     }
                     pinsSection
                     nearbySection
                     alertsSection
-                    popularSection
+                    popularSection(proxy: proxy)
                     favoritesSection
                     if !store.recents.isEmpty {
                         recentsSection
@@ -94,8 +100,11 @@ struct HomeView: View {
                     return
                 }
                 if query == lastSearchedKeyword && hasSearched { return }
+                if popularLoadingRoute == query { return }
                 try? await Task.sleep(nanoseconds: 400_000_000)
                 if Task.isCancelled { return }
+                if query == lastSearchedKeyword && hasSearched { return }
+                if popularLoadingRoute == query { return }
                 await search()
             }
             .task(id: locationKey) {
@@ -112,6 +121,7 @@ struct HomeView: View {
                     await loadPinETA()
                 }
             }
+          }
         }
     }
 
@@ -223,7 +233,7 @@ struct HomeView: View {
 
     // MARK: 熱門路線磚格
 
-    private var popularSection: some View {
+    private func popularSection(proxy: ScrollViewProxy) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             SectionHeader(title: "熱門路線", systemImage: "flame.fill", palette: palette)
             LazyVGrid(columns: [GridItem(.flexible(), spacing: 12),
@@ -232,13 +242,17 @@ struct HomeView: View {
                       spacing: 12) {
                 ForEach(popularRoutes, id: \.self) { route in
                     Button {
-                        keyword = route
-                        searchFocused = false
+                        Task { await openPopularRoute(route, proxy: proxy) }
                     } label: {
                         VStack(spacing: 7) {
-                            Image(systemName: "bus.fill")
-                                .font(.body.weight(.bold))
-                                .foregroundStyle(palette.accent)
+                            if popularLoadingRoute == route {
+                                ProgressView()
+                                    .tint(palette.accent)
+                            } else {
+                                Image(systemName: "bus.fill")
+                                    .font(.body.weight(.bold))
+                                    .foregroundStyle(palette.accent)
+                            }
                             Text(route)
                                 .font(.subheadline.weight(.bold))
                                 .foregroundStyle(palette.primaryText)
@@ -250,7 +264,48 @@ struct HomeView: View {
                     }
                     .buttonStyle(.plain)
                     .glassCard(palette, cornerRadius: 18, interactive: true)
-                    .accessibilityLabel("搜尋 \(route) 路線")
+                    .disabled(popularLoadingRoute != nil)
+                    .opacity(popularLoadingRoute != nil && popularLoadingRoute != route ? 0.55 : 1)
+                    .accessibilityLabel("開啟 \(route) 路線")
+                }
+            }
+        }
+    }
+
+    /// 點熱門磚格：直接搜尋（不受 keyword 相同被擋），
+    /// 精準比對只有一條就直接進路線頁；多條變體捲到搜尋結果讓使用者選；
+    /// 查無/失敗捲到錯誤/結果區顯示友善訊息，不要沒反應。
+    private func openPopularRoute(_ route: String, proxy: ScrollViewProxy) async {
+        guard popularLoadingRoute == nil else { return }
+        popularLoadingRoute = route
+        searchFocused = false
+        keyword = route
+        defer { popularLoadingRoute = nil }
+
+        let found = await search(force: true)
+        guard let found else {
+            // 搜尋失敗：錯誤卡在首頁上方，捲過去讓使用者看到
+            withAnimation(.easeInOut(duration: 0.35)) {
+                proxy.scrollTo("searchError", anchor: .top)
+            }
+            return
+        }
+        let exactMatches = found.filter { $0.routeName == route }
+        if exactMatches.count == 1, let only = exactMatches.first {
+            navigationPath.append(RouteDestination(summary: only))
+        } else if found.count == 1, let only = found.first {
+            navigationPath.append(RouteDestination(summary: only))
+        } else {
+            // 多條變體或查無：捲到搜尋結果區（查無時結果區有友善提示）
+            if found.isEmpty {
+                errorMessage = "找不到「\(route)」這條路線，可能名稱與資料來源不一致，請用搜尋輸入關鍵字試試"
+                hasSearched = false
+                withAnimation(.easeInOut(duration: 0.35)) {
+                    proxy.scrollTo("searchError", anchor: .top)
+                }
+            } else {
+                withAnimation(.easeInOut(duration: 0.35)) {
+                    proxy.scrollTo("searchResults", anchor: .top)
                 }
             }
         }
@@ -330,7 +385,9 @@ struct HomeView: View {
 
     private func nearbyCard(_ station: NearbyStation) -> some View {
         Button {
-            selectedStation = station
+            var selected = station
+            selected.directionLabel = directionLabels[station.id]
+            selectedStation = selected
         } label: {
             VStack(alignment: .leading, spacing: 9) {
                 HStack(spacing: 10) {
@@ -341,7 +398,7 @@ struct HomeView: View {
                         .font(.body.weight(.bold))
                         .foregroundStyle(palette.primaryText)
                         .lineLimit(1)
-                    CityTag(city: station.city, palette: palette)
+                    CityTag(city: station.city, palette: palette, labelOverride: station.cityLabel)
                     Spacer(minLength: 4)
                     Text(station.distanceText)
                         .font(.footnote.weight(.bold))
@@ -349,6 +406,19 @@ struct HomeView: View {
                     Image(systemName: "chevron.right")
                         .font(.caption.weight(.bold))
                         .foregroundStyle(palette.secondaryText)
+                }
+                // 方向標示：往<終點> 優先，推導不到退回地址（已去掉方位括號）
+                if let directionText = directionLabels[station.id] ?? station.cleanAddress {
+                    HStack(spacing: 5) {
+                        Image(systemName: "signpost.right.fill")
+                            .font(.caption.weight(.bold))
+                        Text(directionText)
+                            .font(.footnote.weight(.semibold))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(directionLabels[station.id] != nil
+                                     ? palette.accent : palette.secondaryText)
+                    .padding(.leading, 34)
                 }
                 if !station.routeNames.isEmpty {
                     HStack(spacing: 6) {
@@ -375,7 +445,7 @@ struct HomeView: View {
         }
         .buttonStyle(.plain)
         .glassCard(palette, cornerRadius: 18, interactive: true)
-        .accessibilityLabel("\(station.name)，距離約 \(station.distanceText)，點按看各路線到站")
+        .accessibilityLabel("\(station.name)\(directionLabels[station.id].map { "，\($0)" } ?? "")，距離約 \(station.distanceText)，點按看各路線到站")
     }
 
     // MARK: 營運通告摘要
@@ -674,28 +744,36 @@ struct HomeView: View {
 
     // MARK: 動作
 
-    private func search() async {
+    /// 回傳搜尋結果；失敗回 nil（errorMessage 已設定），被新搜尋取代也回 nil。
+    @discardableResult
+    private func search(force: Bool = false) async -> [RouteSummary]? {
         let query = keyword.trimmingCharacters(in: .whitespaces)
-        guard !query.isEmpty else { return }
+        guard !query.isEmpty else { return nil }
+        if !force, query == lastSearchedKeyword, hasSearched {
+            return results
+        }
         searchGeneration += 1
         let generation = searchGeneration
         isSearching = true
         errorMessage = nil
         do {
             let found = try await APIClient.shared.searchRoutes(keyword: query)
-            guard generation == searchGeneration, !Task.isCancelled else { return }
+            guard generation == searchGeneration, !Task.isCancelled else { return nil }
             results = found
             hasSearched = true
             lastSearchedKeyword = query
             isSearching = false
+            return found
         } catch is CancellationError {
             if generation == searchGeneration { isSearching = false }
+            return nil
         } catch {
-            guard generation == searchGeneration, !Task.isCancelled else { return }
+            guard generation == searchGeneration, !Task.isCancelled else { return nil }
             results = []
             hasSearched = false
             errorMessage = (error as? LocalizedError)?.errorDescription ?? "搜尋失敗，請稍後再試"
             isSearching = false
+            return nil
         }
     }
 
@@ -732,6 +810,15 @@ struct HomeView: View {
                     radius: 1000)
             }
             nearbyStations = Array(found.prefix(5))
+            // 清單先顯示，方向標示非同步補上（每座至多查兩條路線站序，有快取）
+            let displayed = nearbyStations
+            Task {
+                for station in displayed where directionLabels[station.id] == nil {
+                    if let label = await APIClient.shared.directionLabel(for: station) {
+                        directionLabels[station.id] = label
+                    }
+                }
+            }
         } catch {
             nearbyStations = []
             nearbyFailed = true
@@ -758,18 +845,27 @@ struct HomeView: View {
     }
 
     private func loadPinETA() async {
+        // 同一路線＋縣市的多張通勤卡合併成一次 ETA 請求，減少打 TDX 的次數
+        var groups: [String: [CommutePin]] = [:]
         for pin in store.pins {
+            groups["\(pin.cityRaw)|\(pin.routeName)", default: []].append(pin)
+        }
+        for pins in groups.values {
+            guard let first = pins.first else { continue }
             do {
-                let entries = try await APIClient.shared.eta(routeName: pin.routeName, city: pin.city)
-                let match = entries.first {
-                    ($0.Direction ?? 0) == pin.direction
-                        && (($0.StopUID != nil && $0.StopUID == pin.stopUID)
-                            || ($0.StopID != nil && $0.StopID == pin.stopID)
-                            || $0.StopName?.text == pin.stopName)
+                let entries = try await APIClient.shared.eta(routeName: first.routeName,
+                                                             city: first.city)
+                for pin in pins {
+                    let match = entries.first {
+                        ($0.Direction ?? 0) == pin.direction
+                            && (($0.StopUID != nil && $0.StopUID == pin.stopUID)
+                                || ($0.StopID != nil && $0.StopID == pin.stopID)
+                                || $0.StopName?.text == pin.stopName)
+                    }
+                    pinETA[pin.id] = match?.displayText ?? "—"
                 }
-                pinETA[pin.id] = match?.displayText ?? "—"
             } catch {
-                if pinETA[pin.id] == nil {
+                for pin in pins where pinETA[pin.id] == nil {
                     pinETA[pin.id] = "讀取失敗"
                 }
             }

@@ -14,9 +14,52 @@ struct APIClient {
         var errorDescription: String? {
             switch self {
             case .badURL: return "請求網址錯誤"
+            case .http(let code) where code == 429:
+                return "資料來源忙碌中，已自動重試仍無回應，請稍候再試"
+            case .http(let code) where (500..<600).contains(code):
+                return "伺服器暫時無法回應，已自動重試，請稍候再試"
             case .http(let code): return "伺服器回應錯誤（HTTP \(code)），請稍後再試"
             }
         }
+    }
+
+    // MARK: 靜態資料 in-memory 快取（只存成功回應，失敗不進快取、重試會真的重打）
+
+    private struct CacheEntry {
+        let data: Data
+        let expiresAt: Date
+    }
+
+    private static var cache: [String: CacheEntry] = [:]
+    private static let cacheLock = NSLock()
+
+    /// 靜態資源快取秒數；即時資料（ETA／車輛）不快取。
+    private static func cacheTTL(resource: String) -> TimeInterval? {
+        switch resource {
+        case "DisplayStopOfRoute", "Shape", "Schedule":
+            return 30 * 60
+        case "Alert":
+            return 10 * 60
+        default:
+            return nil
+        }
+    }
+
+    private static func cachedData(for key: String) -> Data? {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        guard let entry = cache[key] else { return nil }
+        if entry.expiresAt <= Date() {
+            cache.removeValue(forKey: key)
+            return nil
+        }
+        return entry.data
+    }
+
+    private static func storeCache(_ data: Data, for key: String, ttl: TimeInterval) {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        cache[key] = CacheEntry(data: data, expiresAt: Date().addingTimeInterval(ttl))
     }
 
     private func fetch<T: Decodable>(_ type: [T].Type, resource: String, city: City,
@@ -32,15 +75,63 @@ struct APIClient {
             urlString += "&$spatialFilter=\(encoded)"
         }
         guard let url = URL(string: urlString) else { throw APIError.badURL }
+
+        // 靜態資料快取命中直接解碼，不打網路（搜尋抓過的站序進路線頁可重用）
+        let ttl = Self.cacheTTL(resource: resource)
+        if ttl != nil, let cached = Self.cachedData(for: urlString) {
+            return try JSONDecoder().decode([T].self, from: cached)
+        }
+
         var request = URLRequest(url: url)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue("ios/1.2", forHTTPHeaderField: "X-TaipeiEBus-Client")
+        request.setValue("ios/1.3", forHTTPHeaderField: "X-TaipeiEBus-Client")
         request.timeoutInterval = 20
-        let (data, response) = try await URLSession.shared.data(for: request)
-        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-            throw APIError.http(http.statusCode)
+
+        // 429（TDX rate limit）與 5xx 自動重試最多 3 次，指數退避＋抖動；
+        // 有 Retry-After 就照它等（上限 15 秒）。其他 4xx 不重試。
+        let maxRetries = 3
+        var attempt = 0
+        while true {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 200
+            if (200..<300).contains(statusCode) {
+                if let ttl {
+                    Self.storeCache(data, for: urlString, ttl: ttl)
+                }
+                return try JSONDecoder().decode([T].self, from: data)
+            }
+            let retryable = statusCode == 429 || (500..<600).contains(statusCode)
+            guard retryable, attempt < maxRetries else {
+                throw APIError.http(statusCode)
+            }
+            attempt += 1
+            let backoff = pow(2.0, Double(attempt - 1)) // 1s / 2s / 4s
+            let jitter = Double.random(in: 0...0.5)
+            var delay = backoff + jitter
+            if let http = response as? HTTPURLResponse,
+               let retryAfter = Self.retryAfterSeconds(from: http) {
+                delay = min(max(retryAfter, 0.5), 15)
+            }
+            try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            try Task.checkCancellation()
         }
-        return try JSONDecoder().decode([T].self, from: data)
+    }
+
+    private static func retryAfterSeconds(from response: HTTPURLResponse) -> TimeInterval? {
+        guard let value = response.value(forHTTPHeaderField: "Retry-After")?
+            .trimmingCharacters(in: .whitespaces), !value.isEmpty else { return nil }
+        if let seconds = TimeInterval(value) {
+            return seconds
+        }
+        // HTTP-date 形式
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+        if let date = formatter.date(from: value) {
+            return max(date.timeIntervalSinceNow, 0)
+        }
+        return nil
     }
 
     private func exactFilter(_ routeName: String) -> String {
@@ -155,42 +246,150 @@ struct APIClient {
                 let distance = origin.distance(
                     from: CLLocation(latitude: coordinate.latitude,
                                      longitude: coordinate.longitude))
+                var taggedStops = entry.Stops ?? []
+                for index in taggedStops.indices {
+                    taggedStops[index].sourceCityRaw = city.rawValue
+                }
                 merged.append(NearbyStation(
                     stationID: entry.StationID ?? name,
                     name: name,
                     cityRaw: city.rawValue,
+                    cityRaws: [city.rawValue],
                     distance: distance,
-                    stops: entry.Stops ?? []
+                    stops: taggedStops,
+                    address: entry.StationAddress
                 ))
             }
         }
-        // 同站位去重（保留距離近的），依距離排序
+        // 跨市合併：同一實體站牌在臺北＋新北資料源 StationID 相同、路線不同
+        // （如福德里：臺北 651、新北 667），合併成一列、路線與站牌全保留。
+        var byStationID: [String: NearbyStation] = [:]
+        for station in merged.sorted(by: { $0.distance < $1.distance }) {
+            if var existing = byStationID[station.stationID] {
+                for raw in station.cityRaws where !existing.cityRaws.contains(raw) {
+                    existing.cityRaws.append(raw)
+                }
+                var seenStops = Set(existing.stops.map {
+                    "\($0.sourceCityRaw ?? "")|\($0.StopID ?? "")|\($0.RouteName?.text ?? "")"
+                })
+                for stop in station.stops {
+                    let key = "\(stop.sourceCityRaw ?? "")|\(stop.StopID ?? "")|\(stop.RouteName?.text ?? "")"
+                    if seenStops.insert(key).inserted {
+                        existing.stops.append(stop)
+                    }
+                }
+                if existing.address?.isEmpty != false {
+                    existing.address = station.address
+                }
+                existing.distance = min(existing.distance, station.distance)
+                byStationID[station.stationID] = existing
+            } else {
+                byStationID[station.stationID] = station
+            }
+        }
+        return byStationID.values.sorted { $0.distance < $1.distance }
+    }
+
+    /// 站牌方向標示「往<終點>」：取經過路線（至多前兩條）查站序，
+    /// 找包含本站 StopUID/StopID 的方向，該方向最後一站即終點。
+    /// 站序有 30 分鐘快取；依序查不並發，避免打爆 API。
+    /// 推導不到（查無/429 重試後仍失敗）回 nil，呼叫端退回顯示地址。
+    func directionLabel(for station: NearbyStation) async -> String? {
+        // 候選路線：去重（路線名＋來源城市），保留站牌 Stops 的原始順序，至多兩條
         var seen = Set<String>()
-        return merged
-            .sorted { $0.distance < $1.distance }
-            .filter { seen.insert($0.id).inserted }
+        var candidates: [(routeName: String, city: City)] = []
+        for stop in station.stops {
+            guard let routeName = stop.RouteName?.text, !routeName.isEmpty else { continue }
+            let city = City(rawValue: stop.sourceCityRaw ?? station.cityRaw) ?? station.city
+            if seen.insert("\(city.rawValue)|\(routeName)").inserted {
+                candidates.append((routeName, city))
+                if candidates.count == 2 { break }
+            }
+        }
+
+        var terminals: [String] = []
+        for candidate in candidates {
+            // 本站在這條路線上的站牌識別（同路線可能不只一筆）
+            let stationStops = station.stops.filter {
+                $0.RouteName?.text == candidate.routeName
+                    && ($0.sourceCityRaw ?? station.cityRaw) == candidate.city.rawValue
+            }
+            let stopUIDs = Set(stationStops.compactMap { $0.StopUID }.filter { !$0.isEmpty })
+            let stopIDs = Set(stationStops.compactMap { $0.StopID }.filter { !$0.isEmpty })
+            guard !stopUIDs.isEmpty || !stopIDs.isEmpty else { continue }
+
+            guard let entries = try? await stopsOfRoute(routeName: candidate.routeName,
+                                                        city: candidate.city) else {
+                continue // 失敗靜默跳過，退回地址
+            }
+            for entry in entries {
+                let stops = (entry.Stops ?? []).sorted { $0.sequence < $1.sequence }
+                let containsStation = stops.contains { stop in
+                    if let uid = stop.StopUID, stopUIDs.contains(uid) { return true }
+                    if let id = stop.StopID, stopIDs.contains(id) { return true }
+                    return false
+                }
+                if containsStation, let terminal = stops.last?.name, !terminal.isEmpty {
+                    if !terminals.contains(terminal) {
+                        terminals.append(terminal)
+                    }
+                    break
+                }
+            }
+        }
+
+        guard !terminals.isEmpty else { return nil }
+        let label = terminals.map { "往\($0)" }.joined(separator: "／")
+        // 還有沒查的路線且只推導出一個終點時加「等」，避免誤以為全部同終點
+        if terminals.count == 1 && station.routeNames.count > candidates.count {
+            return label + " 等"
+        }
+        return label
     }
 
     /// 站牌看板：以站位的 StopID 逐一查 ETA（Worker 允許 StopID eq 篩選），
     /// 合併所有路線的到站資訊。單一 StopID 失敗就跳過。
     func etaForStation(_ station: NearbyStation) async -> [ETAEntry] {
-        let stopIDs = Array(Set(station.stops.compactMap { $0.StopID })).prefix(30)
-        return await withTaskGroup(of: [ETAEntry].self) { group in
-            for stopID in stopIDs {
-                group.addTask {
-                    let filter = "StopID eq '\(stopID.replacingOccurrences(of: "'", with: ""))'"
-                    return (try? await self.fetch([ETAEntry].self,
-                                                  resource: "EstimatedTimeOfArrival",
-                                                  city: station.city,
-                                                  filter: filter)) ?? []
-                }
+        // 跨市合併站牌：每個 StopID 用它自己的來源城市查 ETA，再合併
+        var seenPairs = Set<String>()
+        var pairs: [(stopID: String, city: City)] = []
+        for stop in station.stops {
+            guard let stopID = stop.StopID, !stopID.isEmpty else { continue }
+            let city = City(rawValue: stop.sourceCityRaw ?? station.cityRaw) ?? station.city
+            if seenPairs.insert("\(city.rawValue)|\(stopID)").inserted {
+                pairs.append((stopID, city))
             }
-            var all: [ETAEntry] = []
-            for await entries in group {
+        }
+        // 分批查詢（每批 8 個並發），避免一次大量請求觸發 TDX rate limit
+        let limited = Array(pairs.prefix(40))
+        var all: [ETAEntry] = []
+        for batchStart in stride(from: 0, to: limited.count, by: 8) {
+            let batch = Array(limited[batchStart..<min(batchStart + 8, limited.count)])
+            let batchResults = await withTaskGroup(of: [ETAEntry].self) { group in
+                for pair in batch {
+                    group.addTask {
+                        let filter = "StopID eq '\(pair.stopID.replacingOccurrences(of: "'", with: ""))'"
+                        var entries = (try? await self.fetch([ETAEntry].self,
+                                                      resource: "EstimatedTimeOfArrival",
+                                                      city: pair.city,
+                                                      filter: filter)) ?? []
+                        for index in entries.indices {
+                            entries[index].sourceCityRaw = pair.city.rawValue
+                        }
+                        return entries
+                    }
+                }
+                var collected: [[ETAEntry]] = []
+                for await entries in group {
+                    collected.append(entries)
+                }
+                return collected
+            }
+            for entries in batchResults {
                 all.append(contentsOf: entries)
             }
-            return all
         }
+        return all
     }
 
     func vehicleInfo(plate: String, city: City) async throws -> VehicleInfo? {
