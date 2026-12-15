@@ -73,6 +73,126 @@ struct BusStop: Decodable, Identifiable, Hashable {
     var coordinate: CLLocationCoordinate2D? { StopPosition?.coordinate }
 }
 
+/// 路線搜尋共用：分類快捷鍵、跳蛙內建名單、關鍵字正規化（與網站一致）。
+/// 跳蛙公車 TDX 正式名稱多數沒有「跳蛙」字（如「蘆洲-南港」），
+/// contains 只查得到 853跳蛙/939跳蛙，故內建名單（全部新北）合併顯示。
+enum RouteSearch {
+    static let categories = ["紅", "藍", "綠", "棕", "橘", "小", "幹線", "先導",
+                             "市民", "跳蛙", "內科", "南軟", "夜間", "貓空",
+                             "懷恩", "F", "R", "T"]
+
+    static let jumpFrogRouteNames = [
+        "瑞芳-松山車站(北客)",
+        "瑞芳-內科(北客)",
+        "中和自立路-新店",
+        "捷運七張站-全球工業區",
+        "新店北新路-政大一街",
+        "三重-內科",
+        "蘆洲-中正高中",
+        "土城-南天母廣場",
+        "五股-內湖科技園區",
+        "中和左岸社區-捷運頂溪站",
+        "中和環河西路-永和仁愛路",
+        "捷運頂溪站-捷運頂埔站",
+        "土城金城路-樹林大安路",
+        "萬里-內湖科技園區",
+        "林口(文化三路)-捷運圓山站",
+        "捷運蘆洲站-內湖科技園區",
+        "林口-捷運圓山站",
+        "林口-內湖科技園區",
+        "林口-臺北長庚醫院",
+        "林口-臺北車站(承德)",
+        "林口(文化北路)-捷運圓山站",
+        "林口-板橋",
+        "林口-捷運府中站",
+        "新店-汐止",
+        "汐止-台北101",
+        "瑞芳-松山車站(基客)",
+        "瑞芳-內科(基客)",
+        "瑞芳-南港",
+        "蘆洲中正路-士林中正路",
+        "淡水-內湖科技園區",
+        "淡水-國道1號-南港車站",
+        "淡水新市鎮-板橋",
+        "新店(綠中海)-捷運新店站",
+        "蘆洲-南港",
+        "蘆洲-內湖",
+        "三峽-捷運台大醫院站",
+        "鶯歌火車站-中正紀念堂",
+        "捷運景安站-三峽臺北大學",
+        "泰山-內湖",
+        "泰山-內湖(直達)",
+        "853跳蛙",
+        "石門-捷運紅樹林站",
+        "939跳蛙",
+        "鶯歌火車站-松山機場",
+        "新店高中-三峽",
+        "三峽-內科",
+        "三峽-捷運府中站",
+        "三峽-臺北市信義區",
+        "捷運忠孝復興站-三峽",
+        "中和-新北板橋公車站",
+        "林口-捷運忠孝敦化站",
+        "樹林後火車站-海洋公園",
+        "湯泉-大坪林-湯泉",
+        "台北小城-大坪林",
+        "湯泉-崇光中學",
+        "湯泉-十四張-大坪林"
+    ]
+
+    /// 關鍵字正規化：全形連字號/括號轉半形、去掉空白、去掉尾綴「跳蛙公車/公車」
+    /// （例：石門-捷運紅樹林站 跳蛙公車 → 石門-捷運紅樹林站；跳蛙公車 → 跳蛙）
+    static func normalize(_ input: String) -> String {
+        var value = input.trimmingCharacters(in: .whitespaces)
+        for dash in ["－", "—", "–", "―"] {
+            value = value.replacingOccurrences(of: dash, with: "-")
+        }
+        value = value.replacingOccurrences(of: "（", with: "(")
+                     .replacingOccurrences(of: "）", with: ")")
+                     .replacingOccurrences(of: " ", with: "")
+                     .replacingOccurrences(of: "\u{3000}", with: "")
+        if value.hasSuffix("跳蛙公車") {
+            value = String(value.dropLast(4))
+            if value.isEmpty { value = "跳蛙" }
+        } else if value.count > 2 && value.hasSuffix("公車") {
+            value = String(value.dropLast(2))
+        }
+        return value
+    }
+
+    /// 由路線名拆起訖（跳蛙內建名單顯示用，近似即可）
+    static func terminals(for name: String) -> (departure: String, destination: String) {
+        switch name {
+        case "853跳蛙": return ("三芝", "捷運紅樹林站")
+        case "939跳蛙": return ("三峽", "臺北市政府")
+        default:
+            let parts = name.split(separator: "-").map(String.init)
+            guard parts.count >= 2, let first = parts.first, let last = parts.last else {
+                return ("", "")
+            }
+            return (first, last)
+        }
+    }
+
+    static var jumpFrogSummaries: [RouteSummary] {
+        jumpFrogRouteNames.map { name in
+            let ends = terminals(for: name)
+            return RouteSummary(routeName: name,
+                                cityRaw: City.newTaipei.rawValue,
+                                departure: ends.departure,
+                                destination: ends.destination)
+        }
+    }
+}
+
+/// TDX Route 端點回傳（路線搜尋用，經 Worker $select 只取輕量欄位）
+struct RouteEntry: Decodable {
+    var RouteUID: String?
+    var RouteName: LocalizedName?
+    var DepartureStopNameZh: String?
+    var DestinationStopNameZh: String?
+}
+
 struct StopsOfRoute: Decodable {
     var RouteUID: String?
     var RouteID: String?

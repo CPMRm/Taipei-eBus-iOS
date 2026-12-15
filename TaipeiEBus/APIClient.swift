@@ -36,7 +36,7 @@ struct APIClient {
     /// 靜態資源快取秒數；即時資料（ETA／車輛）不快取。
     private static func cacheTTL(resource: String) -> TimeInterval? {
         switch resource {
-        case "DisplayStopOfRoute", "Shape", "Schedule":
+        case "Route", "DisplayStopOfRoute", "Shape", "Schedule":
             return 30 * 60
         case "Alert":
             return 10 * 60
@@ -63,7 +63,8 @@ struct APIClient {
     }
 
     private func fetch<T: Decodable>(_ type: [T].Type, resource: String, city: City,
-                                     filter: String?, spatial: String? = nil) async throws -> [T] {
+                                     filter: String?, spatial: String? = nil,
+                                     select: String? = nil) async throws -> [T] {
         var urlString = "\(baseURL)/\(resource)/City/\(city.rawValue)?$format=JSON"
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
         if let filter {
@@ -73,6 +74,10 @@ struct APIClient {
         if let spatial {
             let encoded = spatial.addingPercentEncoding(withAllowedCharacters: allowed) ?? spatial
             urlString += "&$spatialFilter=\(encoded)"
+        }
+        if let select {
+            let encoded = select.addingPercentEncoding(withAllowedCharacters: allowed) ?? select
+            urlString += "&$select=\(encoded)"
         }
         guard let url = URL(string: urlString) else { throw APIError.badURL }
 
@@ -138,27 +143,51 @@ struct APIClient {
         "RouteName/Zh_tw eq '\(routeName.replacingOccurrences(of: "'", with: ""))'"
     }
 
-    // MARK: 路線搜尋（精準優先，查無再 contains 模糊，與網站一致）
+    // MARK: 路線搜尋（Route 端點輕量欄位，精準優先，查無再 contains 模糊，與網站一致）
+    // 不再用 DisplayStopOfRoute contains 抓全部站序：payload 大又慢、
+    // 容易逾時或撞 TDX 瞬間限流。選定路線後路線頁才查站序。
+
+    private static let routeSearchSelect =
+        "RouteUID,RouteName,DepartureStopNameZh,DestinationStopNameZh,SubRoutes"
 
     func searchRoutes(keyword: String) async throws -> [RouteSummary] {
-        let trimmed = keyword.trimmingCharacters(in: .whitespaces)
+        let trimmed = RouteSearch.normalize(keyword)
         guard !trimmed.isEmpty else { return [] }
 
-        async let taipeiExact = fetch([StopsOfRoute].self, resource: "DisplayStopOfRoute",
-                                      city: .taipei, filter: exactFilter(trimmed))
-        async let newTaipeiExact = fetch([StopsOfRoute].self, resource: "DisplayStopOfRoute",
-                                         city: .newTaipei, filter: exactFilter(trimmed))
-        var results = summarize(try await taipeiExact, city: .taipei)
-            + summarize(try await newTaipeiExact, city: .newTaipei)
+        // 跳蛙特例：內建名單為主，合併 contains 查得到的（853跳蛙/939跳蛙）去重；
+        // 查詢失敗也不擋，內建名單照樣顯示
+        if trimmed == "跳蛙" {
+            var results = RouteSearch.jumpFrogSummaries
+            var seen = Set(results.map { $0.id })
+            let found = await routeEntriesBothCities(
+                filter: "contains(RouteName/Zh_tw, '跳蛙')")
+            for summary in found.summaries where seen.insert(summary.id).inserted {
+                results.append(summary)
+            }
+            return results
+        }
+
+        let exact = await routeEntriesBothCities(filter: exactFilter(trimmed))
+        var results = exact.summaries
+        var hadError = exact.hadError
 
         if results.isEmpty {
-            let fuzzy = "contains(RouteName/Zh_tw, '\(trimmed.replacingOccurrences(of: "'", with: ""))')"
-            async let taipeiFuzzy = fetch([StopsOfRoute].self, resource: "DisplayStopOfRoute",
-                                          city: .taipei, filter: fuzzy)
-            async let newTaipeiFuzzy = fetch([StopsOfRoute].self, resource: "DisplayStopOfRoute",
-                                             city: .newTaipei, filter: fuzzy)
-            results = summarize(try await taipeiFuzzy, city: .taipei)
-                + summarize(try await newTaipeiFuzzy, city: .newTaipei)
+            let fuzzyFilter =
+                "contains(RouteName/Zh_tw, '\(trimmed.replacingOccurrences(of: "'", with: ""))')"
+            let fuzzy = await routeEntriesBothCities(filter: fuzzyFilter)
+            results = fuzzy.summaries
+            hadError = hadError || fuzzy.hadError
+            results = Array(results.sorted {
+                if $0.routeName.count != $1.routeName.count {
+                    return $0.routeName.count < $1.routeName.count
+                }
+                return $0.routeName.localizedStandardCompare($1.routeName) == .orderedAscending
+            }.prefix(60))
+        }
+
+        // 兩市都查不到且有查詢錯誤：是資料來源忙碌，不是真的找不到
+        if results.isEmpty && hadError {
+            throw APIError.http(502)
         }
 
         return results.sorted {
@@ -168,23 +197,44 @@ struct APIClient {
         }
     }
 
-    /// 同一縣市同路線名合併成一筆，起訖站取 Direction 0 首末站（無 0 則取任一方向）
-    private func summarize(_ entries: [StopsOfRoute], city: City) -> [RouteSummary] {
-        var grouped: [String: [StopsOfRoute]] = [:]
-        for entry in entries {
-            guard let name = entry.RouteName?.text, !name.isEmpty else { continue }
-            grouped[name, default: []].append(entry)
+    /// 雙市查 Route；單一縣市失敗不擋另一邊，以 hadError 標記
+    private func routeEntriesBothCities(
+        filter: String
+    ) async -> (summaries: [RouteSummary], hadError: Bool) {
+        let taipeiTask = Task {
+            try? await fetch([RouteEntry].self, resource: "Route",
+                             city: .taipei, filter: filter,
+                             select: Self.routeSearchSelect)
         }
-        return grouped.map { name, group in
-            let base = group.first { ($0.Direction ?? 0) == 0 } ?? group[0]
-            let stops = (base.Stops ?? []).sorted { $0.sequence < $1.sequence }
-            return RouteSummary(
+        let newTaipeiTask = Task {
+            try? await fetch([RouteEntry].self, resource: "Route",
+                             city: .newTaipei, filter: filter,
+                             select: Self.routeSearchSelect)
+        }
+        let taipeiEntries = await taipeiTask.value
+        let newTaipeiEntries = await newTaipeiTask.value
+        let summaries = summarize(taipeiEntries ?? [], city: .taipei)
+            + summarize(newTaipeiEntries ?? [], city: .newTaipei)
+        return (summaries, taipeiEntries == nil || newTaipeiEntries == nil)
+    }
+
+    /// Route 結果轉摘要：起訖取 Departure/DestinationStopNameZh，
+    /// 缺值時由路線名拆；同縣市同名去重
+    private func summarize(_ entries: [RouteEntry], city: City) -> [RouteSummary] {
+        var seen = Set<String>()
+        var summaries: [RouteSummary] = []
+        for entry in entries {
+            guard let name = entry.RouteName?.text, !name.isEmpty,
+                  seen.insert(name).inserted else { continue }
+            let ends = RouteSearch.terminals(for: name)
+            summaries.append(RouteSummary(
                 routeName: name,
                 cityRaw: city.rawValue,
-                departure: stops.first?.name ?? "",
-                destination: stops.last?.name ?? ""
-            )
+                departure: entry.DepartureStopNameZh ?? ends.departure,
+                destination: entry.DestinationStopNameZh ?? ends.destination
+            ))
         }
+        return summaries
     }
 
     // MARK: 路線頁資料

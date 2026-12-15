@@ -39,6 +39,7 @@ struct HomeView: View {
                 VStack(alignment: .leading, spacing: 22) {
                     header
                     searchCard
+                    categoryChips
                     if let errorMessage {
                         errorCard(errorMessage)
                             .id("searchError")
@@ -229,6 +230,42 @@ struct HomeView: View {
             RoundedRectangle(cornerRadius: 24, style: .continuous)
                 .stroke(searchFocused ? palette.accent : Color.clear, lineWidth: 1.6)
         )
+    }
+
+
+    /// 分類快捷鍵（比照台北等公車）：點了以該字搜尋，跳蛙走內建名單
+    private var categoryChips: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(RouteSearch.categories, id: \.self) { category in
+                    Button {
+                        searchFocused = false
+                        if keyword == category {
+                            // 關鍵字沒變不會觸發自動搜尋，直接強制查
+                            Task { await search(force: true) }
+                        } else {
+                            keyword = category // 由 .task(id: keyword) 自動搜尋
+                        }
+                    } label: {
+                        Text(category)
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(keyword == category
+                                             ? Color.white : palette.primaryText)
+                            .padding(.horizontal, 14)
+                            .frame(minHeight: 38)
+                            .background(keyword == category
+                                        ? AnyShapeStyle(palette.brandGradient)
+                                        : AnyShapeStyle(palette.accentSoft))
+                            .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("搜尋\(category)分類路線")
+                }
+            }
+            .padding(.horizontal, 2)
+            .padding(.vertical, 2)
+        }
+        .scrollClipDisabled()
     }
 
     // MARK: 熱門路線磚格
